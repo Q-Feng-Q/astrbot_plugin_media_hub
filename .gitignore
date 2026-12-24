@@ -1,0 +1,11 @@
+# Local reference source bundle, kept beside the plugin but not published.
+/媒体解析参考资料包/
+
+# Python and generated runtime files.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+cache/
+*.log
