@@ -2,6 +2,7 @@
 
 import os
 import re
+import tempfile
 from typing import Optional, List, Dict, Any
 from urllib.parse import quote, urlsplit
 
@@ -138,15 +139,11 @@ def check_cache_dir_available(cache_dir: str) -> bool:
         return False
     try:
         os.makedirs(cache_dir, exist_ok=True)
-        probe_file = os.path.join(cache_dir, ".write_probe")
-        try:
-            with open(probe_file, "w") as f:
-                f.write("probe")
-            os.unlink(probe_file)
-            return True
-        except Exception as e:
-            logger.warning(f"检查缓存目录写入权限失败: {e}")
-            return False
+        # 多个实例同时加载配置时不能互相删除探测文件。
+        with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=".write_probe_") as probe:
+            probe.write(b"probe")
+            probe.flush()
+        return True
     except Exception as e:
         logger.warning(f"检查缓存目录可用性失败: {e}")
         return False

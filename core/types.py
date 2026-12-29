@@ -126,6 +126,7 @@ class LinkBuildMeta(TypedDict):
     is_large_media: bool
     is_normal: bool
     video_files: List[str]
+    video_attachments: Dict[int, Any]
     temp_files: List[str]
     metadata_text_node: Optional[Any]
     preserve_order: bool

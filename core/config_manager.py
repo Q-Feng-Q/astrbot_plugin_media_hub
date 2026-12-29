@@ -349,7 +349,8 @@ class ArchiveConfig:
 @dataclass
 class MediaDisplayConfig:
     video_cover_only: bool = False
-    audio_send_mode: str = "语音"
+    video_send_mode: str = "文件"
+    audio_send_mode: str = "文件"
     image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL
     interleave_images: bool = True
     send_douyin_music: bool = True
@@ -391,7 +392,7 @@ class TextMetadataConfig:
 
 @dataclass
 class HotCommentConfig:
-    count: int = 3
+    count: int = 5
     bilibili: bool = True
     douyin: bool = True
     acfun: bool = True
@@ -615,6 +616,7 @@ class TranslationConfig:
 class AdminConfig:
     clean_cache_keyword: str = "清理媒体"
     debug_mode: bool = False
+    debug_chat: bool = True
 
 
 # ── 配置管理器 ──────────────────────────────────────────
@@ -748,7 +750,7 @@ class ConfigManager:
         hot_comments = self._as_dict(message_raw.get("hot_comments"))
         aggregation_thresholds = self._as_dict(aggregation.get("thresholds"))
 
-        hot_count = self._parse_non_negative_int(hot_comments.get("count", 3), 3)
+        hot_count = self._parse_non_negative_int(hot_comments.get("count", 5), 5)
         any_text_output_enabled = self.parser_output.has_any_text_output()
         if not any_text_output_enabled:
             hot_count = 0
@@ -840,10 +842,8 @@ class ConfigManager:
                     in {Config.IMAGE_SEND_MODE_GROUP, Config.IMAGE_SEND_MODE_SINGLE}
                     else Config.IMAGE_SEND_MODE_ORIGINAL
                 ),
-                audio_send_mode=(
-                    "文件" if str(media_display.get("audio_send_mode", "语音")).strip() == "文件"
-                    else "语音"
-                ),
+                video_send_mode="视频" if media_display.get("video_send_mode") == "视频" else "文件",
+                audio_send_mode="语音" if media_display.get("audio_send_mode") == "语音" else "文件",
                 send_douyin_music=self._parse_bool(
                     media_display.get("send_douyin_music", True),
                     True,
@@ -1266,12 +1266,11 @@ class ConfigManager:
                 False,
                 "admin.debug",
             ),
+            debug_chat=self._parse_bool(admin_raw.get("debug_chat", True), True, "admin.debug_chat"),
         )
-        import logging
-
-        logger.setLevel(logging.DEBUG if self.admin.debug_mode else logging.NOTSET)
         if self.admin.debug_mode:
-            logger.debug("Debug模式已启用")
+            # 不改宿主日志级别，以免连带输出其他插件的调试信息及签名链接。
+            logger.info("【媒体解析中枢】调试模式已启用")
 
         # 清缓存优先，其次是启用的管理员登录指令。只有登录指令忽略大小写。
         clean = self.admin.clean_cache_keyword

@@ -5,7 +5,7 @@ from typing import List, Tuple
 from ..logger import logger
 
 from .platform.base import BaseVideoParser
-from .utils import is_live_url
+from .utils import is_live_url, normalize_share_text
 
 
 class LinkRouter:
@@ -25,6 +25,7 @@ class LinkRouter:
             包含(链接, 解析器)元组的列表，按解析器保留的原文位置排序；
             无法定位的链接按提取顺序保留在其后。
         """
+        text = normalize_share_text(text)
         links_with_position = []
         normalized_link_order = 0
         for parser in self.parsers:

@@ -236,8 +236,8 @@ class MessageSender:
             yield ([Nodes(batch)] if forward else batch), tokens
 
     @staticmethod
-    def _forward_rejected(error: Exception) -> bool:
-        """只有明确拒绝才重发。网络超时或回执丢失时，转发可能已经送达。"""
+    def _explicitly_rejected(error: Exception) -> bool:
+        """只有明确拒绝才补发。网络超时或回执丢失时，消息可能已经送达。"""
         if isinstance(error, (TimeoutError, ConnectionError)):
             return False
         response = getattr(error, "result", None)
@@ -298,7 +298,7 @@ class MessageSender:
             if isinstance(receipt, asyncio.CancelledError):
                 raise receipt
             if isinstance(receipt, Exception):
-                if isinstance(content[0], Nodes) and self._forward_rejected(receipt):
+                if isinstance(content[0], Nodes) and self._explicitly_rejected(receipt):
                     return await self._send_rejected_packet(event, content[0])
                 return receipt
             if receipt is not None:
@@ -317,7 +317,7 @@ class MessageSender:
             result, = await asyncio.gather(send(packet, tokens), return_exceptions=True)
             if isinstance(result, asyncio.CancelledError):
                 raise result
-            if isinstance(result, Exception) and isinstance(packet[0], Nodes) and self._forward_rejected(result):
+            if isinstance(result, Exception) and isinstance(packet[0], Nodes) and self._explicitly_rejected(result):
                 result = await self._send_rejected_packet(event, packet[0], prepared_tokens)
             if isinstance(result, Exception):
                 errors.append(result)
@@ -396,9 +396,10 @@ class MessageSender:
         links: list[LinkBuildMeta],
         *,
         aggregation: "AggregationConfig",
+        video_send_mode: str = "文件",
         image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL,
         quote_message_id: str = "",
-    ) -> None:
+    ) -> int:
         """按相邻链接的有效策略分组，保持消息顺序，译文紧跟对应的原文。"""
         onebot = event.get_platform_name() == "aiocqhttp"
         errors: list[Exception] = []
@@ -409,9 +410,15 @@ class MessageSender:
                 return None
             return aggregation.mode_for(link["platform"])
 
-        async def deliver(content: list, quote: str = "") -> None:
+        async def deliver(content: list, quote: str = "", attachment: Optional[File] = None) -> None:
             nonlocal succeeded
-            error = await self._try_send_content(event, content, quote_message_id=quote)
+            if attachment is not None:
+                error = await self._try_send_content(event, [attachment])
+                if error is not None and self._explicitly_rejected(error):
+                    logger.warning("协议端拒绝视频文件，改为发送可播放视频")
+                    error = await self._try_send_content(event, content)
+            else:
+                error = await self._try_send_content(event, content, quote_message_id=quote)
             if error is None:
                 succeeded += 1
             else:
@@ -437,7 +444,11 @@ class MessageSender:
                 for content in contents:
                     if not merge:
                         quote = quote_message_id if any(node is link["metadata_text_node"] for node in content) else ""
-                        await deliver(content, quote)
+                        attachment = (
+                            link.get("video_attachments", {}).get(id(content[0]))
+                            if video_send_mode == "文件" else None
+                        )
+                        await deliver(content, quote, attachment)
                     elif isinstance(content[0], (Record, File)):
                         # 音频、文件在 OneBot 合并转发内不可靠。
                         standalone.append(content)
@@ -453,6 +464,7 @@ class MessageSender:
         await self._finish_best_effort_delivery(
             event, label="解析结果", expected=succeeded + len(errors), succeeded=succeeded, errors=errors,
         )
+        return len(errors)
 
     async def send_original_images(
         self, event: AstrMessageEvent, images: list[Image], image_send_mode: str,

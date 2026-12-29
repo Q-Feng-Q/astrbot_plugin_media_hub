@@ -653,6 +653,19 @@
                         "hint": "开启后不发送视频节点；每个视频会改为发送封面图片。解析结果有封面时直接使用封面，否则通过本地流式中继尝试截取视频第一帧；需要可用缓存目录和 ffmpeg，输入受下载大小硬限制。",
                         "default": false
                     },
+                    "video_send_mode": {
+                        "description": "逐条发送时的视频格式",
+                        "type": "string",
+                        "options": [
+                            "文件",
+                            "视频"
+                        ],
+                        "condition": {
+                            "video_cover_only": false
+                        },
+                        "hint": "默认以作品标题命名并发送视频文件。没有本地文件或协议端明确拒绝附件时改发可播放视频。合并转发中直接嵌入视频。",
+                        "default": "文件"
+                    },
                     "audio_send_mode": {
                         "description": "音频发送方式",
                         "type": "string",
@@ -661,7 +674,7 @@
                             "文件"
                         ],
                         "hint": "语音以聊天语音发送，格式转换可能需要 ffmpeg；文件保留原始音频。两种方式均单独发送，实际限制由聊天平台决定。",
-                        "default": "语音"
+                        "default": "文件"
                     },
                     "send_douyin_music": {
                         "description": "单独发送抖音图集背景音乐",
@@ -697,7 +710,7 @@
                         "description": "热评条数",
                         "type": "int",
                         "hint": "每条作品获取的热评数量。填 0 时不请求热评，实际条数可能受平台限制。",
-                        "default": 3,
+                        "default": 5,
                         "min": 0
                     },
                     "excluded": {
@@ -1930,8 +1943,17 @@
             "debug": {
                 "description": "调试模式",
                 "type": "bool",
-                "hint": "输出完整工作流详细日志",
+                "hint": "在 AstrBot 日志中用「媒体解析中枢」标记每次处理的开始和结束，显示识别、下载、发送或跳过原因。用相同编号查找同一次请求。",
                 "default": false
+            },
+            "debug_chat": {
+                "description": "在会话中显示调试标记",
+                "type": "bool",
+                "condition": {
+                    "debug": true
+                },
+                "hint": "在链接解析前后各发一条带插件名和编号的消息。关闭后仅记录日志。普通聊天、机器人自身消息和未授权消息不发标记。",
+                "default": true
             }
         }
     }

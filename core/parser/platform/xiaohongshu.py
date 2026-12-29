@@ -42,7 +42,7 @@ XHS_NOTE_DOMAIN_PATTERN = "|".join(re.escape(domain) for domain in XHS_NOTE_DOMA
 _XHS_LINK = re.compile(
     rf"https?://(?:(?:www\.)?(?:{XHS_NOTE_DOMAIN_PATTERN})/(?:explore|discovery/item)/"
     r"(?P<note>[A-Za-z0-9_-]+)(?:/?[?#][^\s<>\"'()，。！？、；：）】」』]*)?"
-    r"|xhslink\.(?:com|cn)/[^\s<>\"'()，。！？、；：）】」』]+)",
+    r"|xhslink\.(?:com|cn)/[^\s<>\"'()，。！？、；：）】」』\u3400-\u9fff]+)",
     re.IGNORECASE,
 )
 
@@ -684,16 +684,19 @@ class XiaohongshuParser(BaseVideoParser):
                         initial_state,
                         final_page_url,
                     )
-                    if not text_only:
-                        if candidate_note.get("type") == "video" and not candidate_note.get("video_url"):
-                            raise RuntimeError("页面中缺少兼容的H.264视频地址")
-                        if candidate_note.get("type") != "video" and not candidate_note.get("image_urls"):
-                            raise RuntimeError("页面中缺少图片地址")
+                    playable = (
+                        candidate_note.get("video_url") if candidate_note["type"] == "video"
+                        else candidate_note.get("image_urls")
+                    )
+                    # 先保留已核验的目标笔记。首选页面缺媒体时仍尝试原始分享页。
+                    if not text_only and not playable and note_data is not None:
+                        continue
                     candidate_comments = self._collect_hot_comments_from_state(initial_state, final_page_url)
                     note_data = candidate_note
                     hot_comments = candidate_comments
                     selected_page_url = final_page_url
-                    break
+                    if text_only or playable:
+                        break
                 except asyncio.CancelledError:
                     raise
                 except SkipParse:
@@ -728,67 +731,23 @@ class XiaohongshuParser(BaseVideoParser):
                 author = f"(主页id:{author_id})"
 
             resolved_url = f"https://www.xiaohongshu.com/explore/{self._extract_note_id(full_url)}"
+            result = {
+                "url": full_url, "resolved_url": resolved_url,
+                "title": title, "author": author, "desc": desc, "timestamp": publish_time,
+                "author_avatar_url": note_data.get("author_avatar_url", ""),
+                "hot_comments": hot_comments or [], "video_urls": [], "image_urls": [],
+            }
             if text_only:
-                return {
-                    "url": full_url, "resolved_url": resolved_url,
-                    "title": title, "author": author, "desc": desc, "timestamp": publish_time,
-                    "author_avatar_url": note_data.get("author_avatar_url", ""),
-                    "hot_comments": hot_comments or [], "video_urls": [], "image_urls": [],
-                }
-            referer = full_url
+                return result
+            if not video_url and not image_urls:
+                kind = "兼容的视频" if note_type == "video" else "图片"
+                result.update(access_status="unavailable", access_message=f"笔记未提供可下载的{kind}地址。")
+                return result
             user_agent = PC_UA if self._is_pc_url(full_url) else ANDROID_UA
-            image_headers = build_request_headers(
-                is_video=False, referer=referer, user_agent=user_agent
+            result.update(
+                video_urls=[[video_url]] if video_url else [],
+                image_urls=[[image] for image in image_urls],
+                image_headers=build_request_headers(is_video=False, referer=full_url, user_agent=user_agent),
+                video_headers=build_request_headers(is_video=True, referer=full_url, user_agent=user_agent),
             )
-            video_headers = build_request_headers(
-                is_video=True, referer=referer, user_agent=user_agent
-            )
-
-            if note_type == "video":
-                if not video_url:
-                    logger.debug(f"[{self.name}] parse: 无法获取视频URL {url}")
-                    raise RuntimeError(f"无法获取视频URL: {url}")
-
-                result_dict = {
-                    "url": full_url,
-                    "resolved_url": resolved_url,
-                    "title": title,
-                    "author": author,
-                    "author_avatar_url": note_data.get("author_avatar_url", ""),
-                    "desc": desc,
-                    "timestamp": publish_time,
-                    "video_urls": [[video_url]],
-                    "image_urls": [],
-                    "image_headers": image_headers,
-                    "video_headers": video_headers,
-                }
-                if hot_comments:
-                    result_dict["hot_comments"] = hot_comments
-                logger.debug(
-                    f"[{self.name}] parse: 解析完成(视频) {url}, title={title[:50]}"
-                )
-                return result_dict
-            else:
-                if not image_urls:
-                    logger.debug(f"[{self.name}] parse: 无法获取图片URL {url}")
-                    raise RuntimeError(f"无法获取图片URL: {url}")
-
-                result_dict = {
-                    "url": full_url,
-                    "resolved_url": resolved_url,
-                    "title": title,
-                    "author": author,
-                    "author_avatar_url": note_data.get("author_avatar_url", ""),
-                    "desc": desc,
-                    "timestamp": publish_time,
-                    "video_urls": [],
-                    "image_urls": [[url] for url in image_urls],
-                    "image_headers": image_headers,
-                    "video_headers": video_headers,
-                }
-                if hot_comments:
-                    result_dict["hot_comments"] = hot_comments
-                logger.debug(
-                    f"[{self.name}] parse: 解析完成(图片) {url}, title={title[:50]}, image_count={len(image_urls)}"
-                )
-                return result_dict
+            return result

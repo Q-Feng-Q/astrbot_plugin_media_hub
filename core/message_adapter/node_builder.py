@@ -17,8 +17,8 @@ from ..types import BuildAllNodesResult, LinkBuildMeta, MediaMetadata
 
 
 TEXT_SECTION_SEPARATOR = "-------------------------------------"
-_AUDIO_FILE_NAME_MAX_BYTES = 80
-_SAFE_AUDIO_FILE_STEM_CHARS = re.compile(
+_MEDIA_FILE_NAME_MAX_BYTES = 80
+_SAFE_MEDIA_FILE_STEM_CHARS = re.compile(
     r"[^A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff _().-]+"
 )
 _WINDOWS_RESERVED_FILE_STEMS = {
@@ -46,22 +46,25 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return "".join(result)
 
 
-def _safe_audio_file_name(
+def _media_file_name(
     title: object,
     extension: str,
-    max_bytes: int = _AUDIO_FILE_NAME_MAX_BYTES,
+    fallback: str,
+    index: str = "",
 ) -> str:
-    """生成适合跨协议端发送的音频文件名。"""
+    """按 UTF-8 字节限制生成文件名，给多条媒体的序号和扩展名预留空间。"""
     suffix = str(extension or "")
-    text = _SAFE_AUDIO_FILE_STEM_CHARS.sub("_", str(title or ""))
+    text = _SAFE_MEDIA_FILE_STEM_CHARS.sub("_", str(title or ""))
     text = re.sub(r"\s+", " ", text).strip(" .-_")
     text = re.sub(r"_+", "_", text)
-    if text.upper() in _WINDOWS_RESERVED_FILE_STEMS:
+    if suffix and text.lower().endswith(suffix.lower()):
+        text = text[:-len(suffix)].strip(" .-_")
+    if text.split(".", 1)[0].upper() in _WINDOWS_RESERVED_FILE_STEMS:
         text = ""
-    suffix_bytes = len(suffix.encode("utf-8"))
-    stem_limit = max(1, max_bytes - suffix_bytes)
+    suffix = index + suffix
+    stem_limit = max(1, _MEDIA_FILE_NAME_MAX_BYTES - len(suffix.encode("utf-8")))
     text = _truncate_utf8(text, stem_limit).strip(" .-_")
-    return (text or "作品音频") + suffix
+    return (text or fallback) + suffix
 
 
 def _split_plain_node(node: Optional[Plain]) -> List[Plain]:
@@ -474,8 +477,9 @@ def build_media_nodes(
     metadata: MediaMetadata,
     use_local_files: bool = False,
     enable_rich_media: bool = True,
-    audio_send_mode: str = "语音",
+    audio_send_mode: str = "文件",
     image_nodes: Optional[Dict[int, Image]] = None,
+    video_attachments: Optional[Dict[int, File]] = None,
 ) -> List[Union[Image, Video, Record, File]]:
     """构建媒体节点
 
@@ -485,6 +489,7 @@ def build_media_nodes(
         enable_rich_media: 是否构建富媒体节点
         audio_send_mode: 音频以语音或原始文件发送。
         image_nodes: 传入时按 image_urls 下标回填成功构建的图片节点。
+        video_attachments: 以视频节点身份关联对应附件，发送时按逐条或合并选择一种。
 
     Returns:
         图片、视频、语音或音频文件节点列表。
@@ -559,36 +564,38 @@ def build_media_nodes(
             if use_fts and file_idx < len(file_token_urls)
             else None
         )
-        if token_url:
-            try:
-                nodes.append(Video.fromURL(token_url))
-                file_idx += 1
-                continue
-            except Exception as e:
-                logger.warning(f"使用文件Token构建视频节点失败: {e}")
-
-        if (
-            mode == "local"
-            and file_idx < len(file_paths)
-            and file_paths[file_idx]
-            and os.path.exists(file_paths[file_idx])
-        ):
-            try:
-                nodes.append(Video.fromFileSystem(file_paths[file_idx]))
-            except Exception as e:
-                logger.warning(f"构建视频节点失败: {file_paths[file_idx]}, 错误: {e}")
-                _mark_media_failure(
-                    metadata, "video", idx, f"构建本地视频节点失败: {e}"
-                )
-        elif mode == "local":
+        path = file_paths[file_idx] if mode == "local" and file_idx < len(file_paths) else None
+        local = bool(path and os.path.isfile(path))
+        if mode == "local" and not local and not token_url:
             _mark_media_failure(metadata, "video", idx, "本地视频文件不存在或不可访问")
         else:
-            actual_video_url = strip_media_prefixes(video_url)
             try:
-                nodes.append(Video.fromURL(actual_video_url))
+                if token_url:
+                    try:
+                        video = Video.fromURL(token_url)
+                    except Exception:
+                        if not local:
+                            raise
+                        token_url = None
+                        video = Video.fromFileSystem(path)
+                elif local:
+                    video = Video.fromFileSystem(path)
+                else:
+                    video = Video.fromURL(strip_media_prefixes(video_url))
             except Exception as e:
-                logger.warning(f"构建视频节点失败: {actual_video_url}, 错误: {e}")
-                _mark_media_failure(metadata, "video", idx, f"构建视频URL节点失败: {e}")
+                logger.warning(f"构建视频节点失败: {type(e).__name__}")
+                _mark_media_failure(metadata, "video", idx, "构建视频节点失败")
+            else:
+                nodes.append(video)
+                if local and video_attachments is not None:
+                    name = _media_file_name(
+                        metadata.get("title"), os.path.splitext(path)[1] or ".mp4",
+                        "作品视频", f"_{idx + 1}" if len(video_urls) > 1 else "",
+                    )
+                    try:
+                        video_attachments[id(video)] = File(name=name, file=path, url=token_url or "")
+                    except (TypeError, ValueError):
+                        logger.warning("当前适配器不支持构建视频附件，保留视频消息")
 
         file_idx += 1
 
@@ -673,9 +680,11 @@ def build_media_nodes(
         )
         try:
             if audio_send_mode == "文件":
-                name = _safe_audio_file_name(
+                name = _media_file_name(
                     metadata.get("title"),
                     os.path.splitext(path)[1],
+                    "作品音频",
+                    f"_{audio_idx + 1}" if len(audio_urls) > 1 else "",
                 )
                 nodes.append(File(name=name, file=path, url=token_url or ""))
             elif token_url:
@@ -719,8 +728,9 @@ def _build_node_parts_for_link(
     max_video_size_mb: float = 0.0,
     enable_text_metadata: bool = True,
     enable_rich_media: bool = True,
-    audio_send_mode: str = "语音",
+    audio_send_mode: str = "文件",
     interleave_images: bool = False,
+    video_attachments: Optional[Dict[int, File]] = None,
 ) -> tuple[
     List[Union[Plain, Image, Video, Record, File]], Optional[Plain], List[Image], List[Plain], Dict[int, Image], List[Plain], List[Plain]
 ]:
@@ -743,6 +753,7 @@ def _build_node_parts_for_link(
         effective_rich_media,
         audio_send_mode,
         image_nodes,
+        video_attachments,
     )
     content_nodes: List[Union[Plain, Image]] = []
     if (
@@ -832,7 +843,7 @@ def build_all_nodes(
     max_video_size_mb: float = 0.0,
     enable_text_metadata: bool = True,
     enable_rich_media: bool = True,
-    audio_send_mode: str = "语音",
+    audio_send_mode: str = "文件",
     interleave_images: bool = False,
     translation_nodes: Optional[List[list]] = None,
 ) -> BuildAllNodesResult:
@@ -866,6 +877,7 @@ def build_all_nodes(
             f"构建节点[{idx}]: {url}, 使用本地文件: {use_local_files}"
         )
 
+        video_attachments: Dict[int, File] = {}
         (
             link_nodes,
             metadata_text_node,
@@ -882,6 +894,7 @@ def build_all_nodes(
             enable_rich_media,
             audio_send_mode,
             interleave_images,
+            video_attachments,
         )
 
         max_video_size = metadata.get("largest_video_size_mb")
@@ -936,6 +949,7 @@ def build_all_nodes(
                     is_large_media=is_large_media,
                     is_normal=not is_large_media,
                     video_files=link_video_files,
+                    video_attachments=video_attachments,
                     temp_files=link_temp_files,
                     metadata_text_node=metadata_text_node,
                     preserve_order=bool(inline_images),

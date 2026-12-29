@@ -14,6 +14,37 @@ class SkipParse(Exception):
     pass
 
 
+# 只为支持的分享域名补全协议，不把邮箱、其他域名的子串或路径片段当成链接。
+_BARE_SHARE_URL = re.compile(
+    r"(?<![a-zA-Z0-9_./:@%=&?#-])(?://)?(?P<host>(?:[a-zA-Z0-9-]+\.)*"
+    r"(?:b23\.tv|bili2233\.cn|bilibili\.com|douyin\.com|iesdouyin\.com|kuaishou\.com|"
+    r"gifshow\.com|chenzhongtech\.com|kspkg\.com|hongguoduanju\.com|novelquickapp\.com|"
+    r"xhslink\.(?:com|cn)|xiaohongshu\.com|rednote\.com|weibo\.(?:com|cn)|acfun\.cn|"
+    r"toutiao\.com|zhihu\.com|douban\.com|dou\.bz|doubanurl\.cn|weixin\.qq\.com|music\.163\.com|"
+    r"ximalaya\.com|goofish\.com|m\.tb\.cn|xiaoheihe\.cn|xueqiu\.com|coolapk(?:1s)?\.com|"
+    r"(?:tiebac?|wapp)\.baidu\.com|bbs\.nga\.cn|nga\.178\.com|ngabbs\.com|hupu\.com|"
+    r"v2ex\.com|juejin\.(?:cn|im)|csdn\.net|cnblogs\.com|"
+    r"youtu\.be|youtube\.com|tiktok\.com|twitter\.com|x\.com|pixiv\.net|"
+    r"github\.com|gitee\.com|gitlab\.com|steamcommunity\.com|store\.steampowered\.com))"
+    r"(?=/[^\s/])",
+    re.IGNORECASE | re.ASCII,
+)
+_SHARE_SEPARATORS = str.maketrans({c: " " for c in "，。；！？、【】《》「」『』“”（）"})
+_INVISIBLE = str.maketrans("", "", "\u200b\u200c\u200d\u2060\ufeff")
+
+
+def normalize_share_text(text: str) -> str:
+    """清理分享文案的不可见字符和标点，保留 URL 路径大小写和已编码的签名。"""
+    if not text:
+        return ""
+    text = text.translate(_INVISIBLE)
+    if "/" not in text and "／" not in text:
+        return text
+    text = text.replace(r"\/", "/").replace("／", "/").replace("：//", "://")
+    text = text.replace("&amp;", "&").replace("&#38;", "&").translate(_SHARE_SEPARATORS)
+    return _BARE_SHARE_URL.sub(r"https://\g<host>", text)
+
+
 def profile_image_url(profile: Any, *fields: str, hosts: Sequence[str], base: str = "") -> str:
     """从已定位的作者资料中选择平台图床上的头像，保留图片签名。"""
     if not isinstance(profile, dict):
@@ -324,30 +355,37 @@ def extract_urls_from_card_data(msg_data: Any) -> list[str]:
         return value if isinstance(value, dict) else {}
 
     urls = []
+
+    def read_target(detail: dict) -> None:
+        for field in ("qqdocurl", "jumpUrl", "jump_url", "jumpurl", "targetUrl", "url"):
+            value = detail.get(field)
+            if not isinstance(value, str) or len(value) > 8192:
+                continue
+            url = normalize_share_text(value.strip()).strip()
+            if not url or any(ch.isspace() for ch in url):
+                continue
+            try:
+                parts = urlsplit(url)
+                if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+                    continue
+            except ValueError:
+                continue
+            if url not in urls:
+                urls.append(url)
+            break
+
     # OneBot 的 data 可能是 JSON 字符串，也可能已由适配器解码。
     for _ in range(3):
         card = as_object(msg_data)
         if not card:
             break
         meta = as_object(card.get("meta"))
-        for key in ("detail_1", "news", "music", "video"):
-            detail = as_object(meta.get(key))
-            for field in ("qqdocurl", "jumpUrl", "jump_url", "url"):
-                value = detail.get(field)
-                if not isinstance(value, str):
-                    continue
-                url = value.strip().replace("&amp;", "&")
-                if not url or len(url) > 8192 or any(ch.isspace() for ch in url):
-                    continue
-                try:
-                    parts = urlsplit(url)
-                    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
-                        continue
-                except ValueError:
-                    continue
-                if url not in urls:
-                    urls.append(url)
-                break
+        for key in ("detail_1", "news", "music", "video", "detail", "share"):
+            read_target(as_object(meta.get(key)))
+        read_target(as_object(as_object(card.get("ark_data")).get("fields")))
+        read_target(as_object(card.get("fields")))
+        if not meta:
+            read_target(card)
         msg_data = card.get("data")
     return urls
 

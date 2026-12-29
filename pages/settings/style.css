@@ -157,6 +157,12 @@ main { margin-left: var(--side); }
 .mode input:checked + .mode-body i { border: 5px solid var(--bright); background: white; }
 .mode-hint { display: flex; align-items: flex-start; margin-top: 14px; color: var(--muted); font-size: 12.5px; line-height: 1.65; gap: 7px; }
 .mode-hint svg { margin-top: 2.5px; }
+.mode-hint .link { margin-left: auto; font-size: 12.5px; flex: none; }
+.output-summary { display: flex; gap: 8px 16px; align-items: center; flex-wrap: wrap; background: var(--quiet); border-radius: 10px; margin-top: 14px; padding: 11px 15px; font-size: 13px; }
+.output-summary .link { margin-left: auto; font-size: 13px; gap: 6px; }
+.trace-guide { padding: 20px 24px; }
+.trace-guide p { overflow-wrap: anywhere; margin: 14px 0 5px; font-size: 13px; color: var(--primary); }
+.trace-guide small { font-size: 13px; color: var(--muted); }
 #conditions { border-radius: 10px; background: var(--quiet); padding: 14px 16px; margin-top: 14px; }
 .thresholds { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; }
 .thresholds label { display: flex; align-items: center; gap: 9px; font-size: 13px; }
@@ -304,6 +310,9 @@ dialog form { display: flex; justify-content: flex-end; gap: 10px; }
   h1 { font-size: 20px; }
 }
 @media (max-width: 740px) {
+  .mode-hint { flex-wrap: wrap; }
+  .mode-hint span { flex: 1 1 75%; }
+  .output-summary, .trace-guide { padding: 12px; }
   :root { --pad: 14px; --top: 62px; }
   .tools { width: 100%; }
   .tools .search-box { min-width: 0; flex: 1; }

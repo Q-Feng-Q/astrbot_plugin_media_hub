@@ -31,7 +31,7 @@ UA = (
 SHORT_LINK_HOSTS = ("b23.tv", "bili2233.cn")
 SHORT_LINK_RE = re.compile(
     rf"https?://(?:{'|'.join(map(re.escape, SHORT_LINK_HOSTS))})"
-    r'/[^\s<>"\'()\[\]]+',
+    r'/[^\s<>"\'()\[\]，。！？、；：）】》」\u3400-\u9fff]+',
     re.IGNORECASE,
 )
 T_BILIBILI_HOST = "t.bilibili.com"
@@ -882,7 +882,7 @@ class BilibiliParser(BaseVideoParser):
 
         short_links_by_key = {}
         for match in SHORT_LINK_RE.finditer(text):
-            link = match.group(0).rstrip('，。！？；：）】》」')
+            link = match.group(0).rstrip('.,!;:，。！？；：）】》」')
             parsed = urlparse(link)
             query = tuple(sorted(
                 (key, value)
@@ -897,7 +897,7 @@ class BilibiliParser(BaseVideoParser):
         for key, (position, link) in short_links_by_key.items():
             matched_links.append((position, ('short', key), link))
 
-        bilibili_domains = r"(?:www|m|mobile)\.bilibili\.com"
+        bilibili_domains = r"(?:(?:www|m|mobile)\.)?bilibili\.com"
 
         bv_url_pattern = (
             rf"https?://{bilibili_domains}/video/"
@@ -947,7 +947,8 @@ class BilibiliParser(BaseVideoParser):
             ss_url = f"https://www.bilibili.com/bangumi/play/ss{season_id}"
             matched_links.append((match.start(), ('SS', season_id), ss_url))
 
-        bv_standalone_pattern = r'\b([Bb][Vv][0-9A-Za-z]{10,})\b(?:\?[^\s<>"\'()\[\]，。！？；：）】》」]*)?'
+        # 中文与字母在 Unicode 中均属于单词字符，\b 会漏掉「看BV…这个视频」。
+        bv_standalone_pattern = r'(?<![a-z0-9_])([Bb][Vv][0-9A-Za-z]{10,})(?![a-z0-9_])(?:\?[^\s<>"\'()\[\]，。！？；：）】》」]*)?'
         bv_standalone_matches = re.finditer(bv_standalone_pattern, text, re.IGNORECASE)
         for match in bv_standalone_matches:
             if any(start <= match.start() < end for start, end in url_spans):
@@ -961,7 +962,7 @@ class BilibiliParser(BaseVideoParser):
                 bv_url += f"?p={page}"
             matched_links.append((match.start(), ('VIDEO', bvid, page), bv_url))
 
-        av_standalone_pattern = r'\b[Aa][Vv](\d+)\b(?:\?[^\s<>"\'()\[\]，。！？；：）】》」]*)?'
+        av_standalone_pattern = r'(?<![a-z0-9_])[Aa][Vv](\d+)(?![a-z0-9_])(?:\?[^\s<>"\'()\[\]，。！？；：）】》」]*)?'
         av_standalone_matches = re.finditer(av_standalone_pattern, text, re.IGNORECASE)
         for match in av_standalone_matches:
             av_num = match.group(1)
@@ -974,7 +975,7 @@ class BilibiliParser(BaseVideoParser):
             matched_links.append((match.start(), ('VIDEO', av2bv(int(av_num)), page), av_url))
 
         opus_pattern = (
-            r"https?://(?:www|m|mobile)\.bilibili\.com/opus/"
+            rf"https?://{bilibili_domains}/opus/"
             r'(\d+)[^\s<>"\'()]*'
         )
         opus_matches = re.finditer(opus_pattern, text, re.IGNORECASE)
@@ -2363,24 +2364,6 @@ class BilibiliParser(BaseVideoParser):
         access_info["message"] = self._build_access_message(access_info)
         return access_info
 
-    async def _analyze_pgc_access(
-        self, ep_id: str, referer: str, session: aiohttp.ClientSession,
-        content_meta: Dict[str, Any], cookie_header: str,
-    ) -> Dict[str, Any]:
-        """探测番剧的访问状态。"""
-        try:
-            data = await self.pgc_playurl_v2(
-                ep_id=ep_id, qn=120, fnval=FNVAL_DASH, referer=referer,
-                session=session, cookie_header=cookie_header,
-            )
-            return self._analyze_play_access(
-                data=data, content_meta=content_meta, cookie_header=cookie_header
-            )
-        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError, KeyError) as e:
-            return self._analyze_play_access(
-                error=e, content_meta=content_meta, cookie_header=cookie_header
-            )
-
     @staticmethod
     def _access_fields_from_info(
         access_info: Optional[Dict[str, Any]],
@@ -2425,25 +2408,30 @@ class BilibiliParser(BaseVideoParser):
                 raise RuntimeError(f"无法获取第 {p_index} P 的 cid")
 
         request = dict(ident, cid=cid, referer=referer, session=session, cookie_header=cookie_header)
-        probe = await self.ugc_playurl(**request, qn=120, fnval=FNVAL_DASH)
+        return await self._playback_candidates(self.ugc_playurl, request)
+
+    async def _playback_candidates(self, fetch, request: dict) -> Tuple[Dict[str, Any], List[str]]:
+        """投稿和番剧共享一次播放探测，保留已取得的完整播放地址作为下载备选。"""
+        probe = await fetch(**request, qn=120, fnval=FNVAL_DASH)
         payload = self._unwrap_playurl_data(probe)
         target_qn = self.best_qn_from_data(probe) or payload.get("quality") or 80
+        backup = self._merged_download_urls(payload) + self._build_dash_download_urls(payload.get("dash") or {})
         try:
-            merged = await self.ugc_playurl(**request, qn=target_qn, fnval=FNVAL_MP4)
-        except _BilibiliRequestLimited:
-            # 首次探测可能已经返回可用的 DASH 流，无需再请求受限接口。
-            urls = self._build_dash_download_urls(payload.get("dash") or {})
-            if not urls:
+            merged = await fetch(**request, qn=target_qn, fnval=FNVAL_MP4)
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError):
+            if not backup:
                 raise
-            return probe, urls
-        urls = self._merged_download_urls(self._unwrap_playurl_data(merged))
-        if not urls:
-            if target_qn == 120 or payload.get("quality") == target_qn:
-                urls = self._build_dash_download_urls(payload.get("dash") or {})
-            if not urls and target_qn != 120:
-                dash = await self.ugc_playurl(**request, qn=target_qn, fnval=FNVAL_DASH)
-                urls = self._build_dash_download_urls(self._unwrap_playurl_data(dash).get("dash") or {})
-        return probe, urls
+            return probe, backup
+        merged_payload = self._unwrap_playurl_data(merged)
+        urls = self._merged_download_urls(merged_payload)
+        if not urls and not backup and target_qn != 120:
+            dash = await fetch(**request, qn=target_qn, fnval=FNVAL_DASH)
+            backup = self._build_dash_download_urls(self._unwrap_playurl_data(dash).get("dash") or {})
+            if backup:
+                probe = dash
+        if urls and not (payload.get("durl") or payload.get("dash")):
+            probe = merged
+        return probe, list(dict.fromkeys(urls + backup))
 
     async def parse_opus(
         self,
@@ -2934,28 +2922,8 @@ class BilibiliParser(BaseVideoParser):
         vtype, ident = self.detect_target(page_url)
         if not vtype:
             raise RuntimeError(f"无法识别视频类型: {url}")
-        access_info: Dict[str, Any] = {}
-        comment_oid: Optional[int] = None
-        comment_type = 1
         target_fields = {}
-
-        async def text_result(info):
-            # 仅文本不依赖播放地址，避免不必要的清晰度探测与视频下载。
-            result = {
-                "url": original_url if _is_short_url(original_url) else page_url,
-                **target_fields,
-                **{key: info.get(key) or "" for key in (
-                    "title", "author", "author_name", "author_avatar_url", "desc", "timestamp", "published_at",
-                )},
-                "image_urls": [], "video_urls": [],
-            }
-            if enable_hot_comments:
-                await self._attach_hot_comments_to_result(
-                    session=session, result=result, oid=comment_oid, comment_type=comment_type,
-                    referer=page_url, cookie_header=cookie_header,
-                )
-            return result
-
+        ep_id = None
         if vtype == "ugc":
             logger.debug(
                 f"[{self.name}] parse_bilibili_minimal: 处理UGC视频，分P={p_index}"
@@ -2966,35 +2934,8 @@ class BilibiliParser(BaseVideoParser):
                     f"?p={p_index}" if p_index > 1 else ""
                 )
                 target_fields["bilibili_cid"] = self._ugc_page_cid(info.get("pages"), p_index)
-            comment_oid_raw = info.get("aid") or ident.get("aid")
-            try:
-                comment_oid = (
-                    int(comment_oid_raw) if comment_oid_raw is not None else None
-                )
-            except (TypeError, ValueError):
-                comment_oid = None
-            if text_only:
-                return await text_result(info)
-            try:
-                probe, download_urls = await self._get_ugc_playback(
-                    ident, info.get("pages"), p_index, page_url, session, cookie_header,
-                )
-            except _BilibiliRequestLimited as exc:
-                logger.warning(f"B站投稿保留已获取的资料：{exc}")
-                download_urls = []
-                enable_hot_comments = False
-                access_info = self._analyze_play_access(
-                    error=exc, content_meta=info, cookie_header=cookie_header
-                )
-            else:
-                access_info = self._analyze_play_access(
-                    data=probe, content_meta=info, cookie_header=cookie_header
-                )
-                if not download_urls:
-                    raise RuntimeError(f"无法获取视频直链: {url}")
         elif vtype == "pgc":
             logger.debug(f"[{self.name}] parse_bilibili_minimal: 处理PGC番剧")
-            FNVAL_MAX = FNVAL_DASH
             ep_id = ident.get("ep_id")
             if not ep_id:
                 season_id = ident.get("season_id")
@@ -3009,131 +2950,66 @@ class BilibiliParser(BaseVideoParser):
             info = await self.get_pgc_info_by_ep(
                 ep_id, session, cookie_header=cookie_header
             )
-            comment_oid_raw = info.get("aid")
-            try:
-                comment_oid = (
-                    int(comment_oid_raw) if comment_oid_raw is not None else None
-                )
-            except (TypeError, ValueError):
-                comment_oid = None
-            if text_only:
-                return await text_result(info)
-            access_info = await self._analyze_pgc_access(
-                referer=page_url,
-                session=session,
-                content_meta=info,
-                cookie_header=cookie_header,
-                ep_id=ep_id,
-            )
-            probe = await self.pgc_playurl_v2(
-                ep_id,
-                qn=120,
-                fnval=FNVAL_MAX,
-                referer=page_url,
-                session=session,
-                cookie_header=cookie_header,
-            )
-            probe_payload = self._unwrap_playurl_data(probe)
-            target_qn = (
-                self.best_qn_from_data(probe) or probe_payload.get("quality") or 80
-            )
-            merged_try = await self.pgc_playurl_v2(
-                ep_id,
-                qn=target_qn,
-                fnval=FNVAL_MP4,
-                referer=page_url,
-                session=session,
-                cookie_header=cookie_header,
-            )
-            merged_payload = self._unwrap_playurl_data(merged_try)
-            download_urls = self._merged_download_urls(merged_payload)
-            if not download_urls:
-                dash_try = await self.pgc_playurl_v2(
-                    ep_id,
-                    qn=target_qn,
-                    fnval=FNVAL_MAX,
-                    referer=page_url,
-                    session=session,
-                    cookie_header=cookie_header,
-                )
-                dash_payload = self._unwrap_playurl_data(dash_try)
-                download_urls = self._build_dash_download_urls(dash_payload.get("dash") or {})
+            target_fields["resolved_url"] = f"https://www.bilibili.com/bangumi/play/ep{ep_id}"
         else:
             raise RuntimeError(f"无法识别视频类型: {url}")
-        card_fields = {
-            key: info[key] for key in ("author_name", "author_avatar_url", "published_at") if info.get(key)
-        }
-        card_fields.update(target_fields)
-        if not download_urls:
-            referer = page_url
-            origin = "https://www.bilibili.com"
-            image_headers, video_headers = self._build_media_headers(
-                referer=referer, origin=origin, cookie_header=cookie_header
-            )
-            result = {
-                "url": original_url if _is_short_url(original_url) else page_url,
-                "title": info.get("title", ""),
-                "author": info.get("author", ""),
-                **card_fields,
-                "desc": info.get("desc", ""),
-                "timestamp": info.get("timestamp", ""),
-                "video_urls": [],
-                "image_urls": [],
-                "image_headers": image_headers,
-                "video_headers": video_headers,
-            }
-            result.update(self._access_fields_from_info(access_info))
-            if result.get("access_status") in (
-                "preview_only",
-                "restricted",
-                "unavailable",
-            ):
-                if enable_hot_comments:
-                    await self._attach_hot_comments_to_result(
-                        session=session,
-                        result=result,
-                        oid=comment_oid,
-                        comment_type=comment_type,
-                        referer=page_url,
-                        cookie_header=cookie_header,
-                    )
-                return result
-            raise RuntimeError(f"无法获取视频直链: {url}")
-        display_url = original_url if _is_short_url(original_url) else page_url
 
-        referer = page_url
-        origin = "https://www.bilibili.com"
-        image_headers, video_headers = self._build_media_headers(
-            referer=referer, origin=origin, cookie_header=cookie_header
-        )
+        # 详情已经成功时，播放地址缺失不应吞掉正文与热评。
+        download_urls = []
+        access_info = {}
+        if not text_only:
+            try:
+                if vtype == "ugc":
+                    probe, download_urls = await self._get_ugc_playback(
+                        ident, info.get("pages"), p_index, page_url, session, cookie_header,
+                    )
+                else:
+                    probe, download_urls = await self._playback_candidates(
+                        self.pgc_playurl_v2,
+                        dict(ep_id=ep_id, referer=page_url, session=session, cookie_header=cookie_header),
+                    )
+                access_info = self._analyze_play_access(
+                    data=probe, content_meta=info, cookie_header=cookie_header,
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, KeyError, ValueError) as exc:
+                if isinstance(exc, _BilibiliRequestLimited):
+                    enable_hot_comments = False
+                logger.warning(f"B 站播放地址获取失败，保留作品资料（{type(exc).__name__}）")
+                reason = "请求受限" if isinstance(exc, _BilibiliRequestLimited) else "播放信息暂不可用"
+                if str(exc).startswith("分P序号超出范围"):
+                    reason = f"未找到第 {p_index} P"
+                access_info = self._analyze_play_access(
+                    error=RuntimeError(reason), content_meta=info, cookie_header=cookie_header,
+                )
+            if not download_urls and (not access_info.get("message") or access_info.get("status") == "full"):
+                access_info.update(status="unavailable", can_access_full_video=False, message="暂无可下载的视频地址。")
+
         result = {
-            "url": display_url,
-            "title": info.get("title", ""),
-            "author": info.get("author", ""),
-            **card_fields,
-            "desc": info.get("desc", ""),
-            "timestamp": info.get("timestamp", ""),
-            "video_urls": self._add_range_prefix_to_video_urls([download_urls]),
+            "url": original_url if _is_short_url(original_url) else page_url,
+            **target_fields,
+            **{key: info.get(key) or "" for key in (
+                "title", "author", "author_name", "author_avatar_url", "desc", "timestamp", "published_at",
+            )},
+            "video_urls": self._add_range_prefix_to_video_urls([download_urls]) if download_urls else [],
             "image_urls": [],
-            "image_headers": image_headers,
-            "video_headers": video_headers,
         }
-        cover_url = self._normalize_bilibili_url(info.get("pic") or "")
-        if cover_url.startswith("http://"):
-            cover_url = "https://" + cover_url[len("http://"):]
-        if cover_url:
-            result["video_cover_urls"] = [[cover_url]]
-        result.update(self._access_fields_from_info(access_info))
+        if not text_only:
+            image_headers, video_headers = self._build_media_headers(
+                referer=page_url, origin="https://www.bilibili.com", cookie_header=cookie_header,
+            )
+            result.update(image_headers=image_headers, video_headers=video_headers)
+            result.update(self._access_fields_from_info(access_info))
+            cover_url = self._normalize_bilibili_url(info.get("pic") or "")
+            if cover_url.startswith("http://"):
+                cover_url = "https://" + cover_url[len("http://"):]
+            if cover_url:
+                if download_urls:
+                    result["video_cover_urls"] = [[cover_url]]
+                else:
+                    result["image_urls"] = [[cover_url]]
         if enable_hot_comments:
             await self._attach_hot_comments_to_result(
-                session=session,
-                result=result,
-                oid=comment_oid,
-                comment_type=comment_type,
-                referer=page_url,
-                cookie_header=cookie_header,
+                session=session, result=result, oid=info.get("aid") or ident.get("aid"), comment_type=1,
+                referer=page_url, cookie_header=cookie_header,
             )
-        logger.debug(
-            f"[{self.name}] parse_bilibili_minimal: 解析完成 {url}, title={result.get('title', '')[:50]}"
-        )
         return result

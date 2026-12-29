@@ -222,19 +222,9 @@ class DouyinParser(BaseVideoParser):
     def _is_supported_douyin_media_url(cls, url: str) -> bool:
         if not cls._is_douyin_url(url):
             return False
-        try:
-            parsed = urlparse(url)
-        except Exception:
-            return False
-        path = parsed.path or ""
-        host = cls._get_host(url)
-        if host == "v.douyin.com":
-            return True
-        if re.search(r"/(?:share/)?(?:video|note|slides)/\d+", path):
-            return True
-        if re.search(r"\d{19}", path):
-            return True
-        return False
+        if cls._is_short_redirect_url(url):
+            return bool(urlparse(url).path.strip("/"))
+        return cls._work_id(url) is not None
 
     def can_parse(self, url: str) -> bool:
         """判断是否可以解析此 URL。"""
@@ -253,43 +243,20 @@ class DouyinParser(BaseVideoParser):
         """从文本中提取抖音链接。"""
         result_links: List[str] = []
         seen_keys = set()
-        seen_urls = set()
-
-        patterns = [
-            (
-                r"https?://v\.douyin\.com/[^\s<>\"'()]+",
-                lambda match, url: f"douyin:short:{url.lower()}",
-            ),
-            (
-                r"https?://(?:www\.)?douyin\.com/note/(\d+)[^\s<>\"'()]*",
-                lambda match, url: f"douyin:note:{match.group(1)}",
-            ),
-            (
-                r"https?://(?:www\.)?douyin\.com/slides/(\d+)[^\s<>\"'()]*",
-                lambda match, url: f"douyin:slides:{match.group(1)}",
-            ),
-            (
-                r"https?://(?:www\.)?douyin\.com/video/(\d+)[^\s<>\"'()]*",
-                lambda match, url: f"douyin:video:{match.group(1)}",
-            ),
-            (
-                r"https?://(?:www\.)?douyin\.com/[^\s<>\"'()]*?(\d{19})"
-                r"[^\s<>\"'()]*",
-                lambda match, url: f"douyin:item:{match.group(1)}",
-            ),
-        ]
-
-        for pattern, build_key in patterns:
-            for match in re.finditer(pattern, text, re.IGNORECASE):
-                matched_url = self._clean_extracted_url(match.group(0))
-                if not matched_url:
+        host = r"https?://(?:v\.douyin\.com|(?:(?:www|m)\.)?(?:ies)?douyin\.com)/"
+        tail = r"""[^\s<>"'()\[\]，。！？、；：）】》」\u3400-\u9fff]"""
+        for match in re.finditer(host + tail + "+", text, re.IGNORECASE):
+            matched_url = self._clean_extracted_url(match[0])
+            if self._is_short_redirect_url(matched_url):
+                if not urlparse(matched_url).path.strip("/"):
                     continue
-                key = build_key(match, matched_url)
-                if key in seen_keys or matched_url in seen_urls:
-                    continue
-                seen_keys.add(key)
-                seen_urls.add(matched_url)
-                result_links.append(matched_url)
+                key = ("short", matched_url)
+            else:
+                key = self._work_id(matched_url)
+            if key is None or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            result_links.append(matched_url)
 
         if result_links:
             logger.debug(
@@ -613,7 +580,9 @@ class DouyinParser(BaseVideoParser):
     def _build_douyin_result_from_item(
         self, item_info: Dict[str, Any]
     ) -> Dict[str, Any]:
-        author_info = item_info.get("author", {})
+        author_info = item_info.get("author") or {}
+        if not isinstance(author_info, dict):
+            author_info = {}
         avatar_urls = self._extract_douyin_image_url_list(author_info.get("avatar_thumb") or {})
         nickname = author_info.get("nickname", "")
         unique_id = author_info.get("unique_id", "")
@@ -635,9 +604,12 @@ class DouyinParser(BaseVideoParser):
             ]
             music_urls = []
 
+        body = str(item_info.get("desc") or "").strip()
+        title = str(item_info.get("item_title") or item_info.get("title") or "").strip()
         return {
             "item_id": str(item_info.get("aweme_id") or item_info.get("id") or ""),
-            "title": item_info.get("desc", ""),
+            "title": title or body,
+            "desc": body if title and title != body else "",
             "author_name": nickname,
             "author_avatar_url": avatar_urls[0] if avatar_urls else "",
             "published_at": self._format_timestamp(item_info.get("create_time"), "%Y-%m-%d %H:%M:%S"),
@@ -828,9 +800,7 @@ class DouyinParser(BaseVideoParser):
                 allow_redirects=True,
             ) as response:
                 redirected_url = str(response.url)
-                if response.status < 400 and (
-                    redirected_url != url or not self._is_short_redirect_url(url)
-                ):
+                if response.status < 400 and (self._work_id(redirected_url) or is_live_url(redirected_url)):
                     return redirected_url
                 logger.debug(
                     f"[{self.name}] HEAD未解析出有效跳转，回退GET: {url}, "
@@ -854,49 +824,37 @@ class DouyinParser(BaseVideoParser):
     async def _parse_douyin(
         self, session: aiohttp.ClientSession, original_url: str, redirected_url: str
     ) -> Dict[str, Any]:
-        is_note = "/note/" in redirected_url or "/note/" in original_url
-        is_slides = "/slides/" in redirected_url or "/slides/" in original_url
-        if is_note or is_slides:
-            logger.debug(f"[{self.name}] parse: 检测到抖音笔记/图文类型")
-            note_match = re.search(r"/(?:note|slides)/(\d+)", redirected_url)
-            if not note_match:
-                note_match = re.search(r"/(?:note|slides)/(\d+)", original_url)
-            if not note_match:
-                raise RuntimeError(f"无法解析此URL: {original_url}")
-
-            note_id = note_match.group(1)
-            result = await self.fetch_douyin_info(
-                session,
-                note_id,
-                is_note=is_note and not is_slides,
-                is_slides=is_slides,
-                referer=redirected_url,
-            )
-            display_url = (
-                f"https://www.douyin.com/slides/{note_id}"
-                if is_slides
-                else f"https://www.douyin.com/note/{note_id}"
-            )
-        else:
-            video_match = re.search(r"/video/(\d+)", redirected_url)
-            if video_match:
-                item_id = video_match.group(1)
-            else:
-                match = re.search(r"(\d{19})", redirected_url) or re.search(
-                    r"(\d{19})", original_url
-                )
-                if not match:
-                    raise RuntimeError(f"无法解析此URL: {original_url}")
-                item_id = match.group(1)
-
-            result = await self.fetch_douyin_info(session, item_id, is_note=False)
-            display_url = original_url
-
+        target = self._work_id(redirected_url) or self._work_id(original_url)
+        if not target:
+            raise RuntimeError("未从抖音分享链接中找到作品编号")
+        kind, item_id = target
+        result = await self.fetch_douyin_info(
+            session, item_id, is_note=kind == "note", is_slides=kind == "slides",
+            referer=redirected_url if self._is_douyin_url(redirected_url) else original_url,
+        )
         if not result:
             raise RuntimeError(f"无法获取视频信息: {original_url}")
 
-        result["display_url"] = display_url
+        result["resolved_url"] = f"https://www.douyin.com/{kind}/{item_id}"
+        result["display_url"] = original_url if kind == "video" else result["resolved_url"]
+        result["item_id"] = item_id
         return result
+
+    @classmethod
+    def _work_id(cls, url: str) -> Optional[tuple[str, str]]:
+        """优先使用作品路径和指定作品参数，避免把分享用户 ID 当成作品 ID。"""
+        if not cls._is_douyin_url(url) or cls._is_short_redirect_url(url):
+            return None
+        parsed = urlparse(url)
+        path = re.search(r"/(note|slides|video)/(\d+)(?:/|$)", parsed.path, re.I)
+        if path:
+            return path[1].lower(), path[2]
+        query = parse_qs(parsed.query)
+        for key in ("modal_id", "aweme_id", "item_id"):
+            for value in query.get(key, []):
+                if re.fullmatch(r"\d{19}", value):
+                    return "video", value
+        return None
 
     @staticmethod
     def _build_result_headers(user_agent: str) -> Dict[str, Dict[str, str]]:
@@ -930,6 +888,8 @@ class DouyinParser(BaseVideoParser):
         for _ in range(10):
             try:
                 data = await self.web_client.fetch_comments(session, item_id, cursor, 20)
+                if not isinstance(data, dict):
+                    break
                 items = data.get("comments")
                 if items is None:
                     break
@@ -989,7 +949,8 @@ class DouyinParser(BaseVideoParser):
         """解析单个抖音链接。"""
         logger.debug(f"[{self.name}] parse: 开始解析 {url}")
         async with self.semaphore:
-            redirected_url = await self.get_redirected_url(session, url)
+            # 已含作品编号的分享地址无需再请求一次跳转页。
+            redirected_url = url if self._work_id(url) else await self.get_redirected_url(session, url)
             if redirected_url != url:
                 logger.debug(
                     f"[{self.name}] parse: URL重定向 {url} -> {redirected_url}"
@@ -1003,7 +964,6 @@ class DouyinParser(BaseVideoParser):
                 raise SkipParse("直播域名链接不解析")
 
             result = await self._parse_douyin(session, url, redirected_url)
-            is_gallery = bool(result.get("is_gallery", False))
             image_url_lists = [
                 url_list for url_list in result.get("image_url_lists", []) if url_list
             ]
@@ -1031,42 +991,20 @@ class DouyinParser(BaseVideoParser):
                 if result.get(key)
             }
 
-            if is_gallery and not video_url_lists:
-                logger.debug(
-                    f"[{self.name}] parse: 检测到图片集，共{len(image_url_lists)}张图片，"
-                    f"背景音乐{len(audio_url_lists)}个"
-                )
-                return {
-                    "url": display_url,
-                    "title": title,
-                    "author": author,
-                    "desc": "",
-                    "timestamp": timestamp,
-                    "platform": "douyin",
-                    "video_urls": [],
-                    "video_cover_urls": [],
-                    "image_urls": image_url_lists,
-                    "audio_urls": audio_url_lists,
-                    "image_headers": headers["image_headers"],
-                    "video_headers": headers["video_headers"],
-                    "audio_headers": headers["audio_headers"],
-                    **card_fields,
-                    **comment_fields,
-                }
-
-            if not video_url_lists:
-                logger.debug(f"[{self.name}] parse: 无法获取视频URL {url}")
-                raise RuntimeError(f"无法获取视频URL: {url}")
-
-            parsed_result = {
+            if not video_url_lists and not image_url_lists:
+                if not (title or result.get("desc") or comments):
+                    raise RuntimeError("抖音作品没有可读取的媒体或正文")
+                card_fields.update(access_status="unavailable", access_message="作品暂未提供可下载的媒体地址。")
+            return {
                 "url": display_url,
+                "resolved_url": result["resolved_url"],
                 "title": title,
                 "author": author,
-                "desc": "",
+                "desc": result.get("desc", ""),
                 "timestamp": timestamp,
                 "platform": "douyin",
                 "video_urls": video_url_lists,
-                "video_cover_urls": video_cover_urls,
+                "video_cover_urls": video_cover_urls if video_url_lists else [],
                 "image_urls": image_url_lists,
                 "audio_urls": audio_url_lists,
                 "image_headers": headers["image_headers"],
@@ -1075,7 +1013,3 @@ class DouyinParser(BaseVideoParser):
                 **card_fields,
                 **comment_fields,
             }
-            logger.debug(
-                f"[{self.name}] parse: 解析完成(douyin) {url}, title={title[:50]}"
-            )
-            return parsed_result

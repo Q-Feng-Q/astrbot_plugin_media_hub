@@ -44,7 +44,7 @@
 
 评论在配置和消息中统称“热评”，实际来源可以是热门、精选、默认顺序、时间顺序评论或游戏评价，具体排序以各平台说明为准。以下规则适用于所有已接入评论的平台，平台章节不再重复：
 
-- 条数由 `message.hot_comments.count` 统一控制，默认 `3`；通过 `message.hot_comments.excluded` 排除指定平台，默认不排除。
+- 条数由 `message.hot_comments.count` 统一控制，默认 `5`。通过 `message.hot_comments.excluded` 排除指定平台，默认不排除。
 - 只有条数大于 `0`、平台开关开启且输出模式包含文本时才请求评论；`仅富媒体` 模式不请求评论。
 - 评论请求的页数、条数与响应体积均有上限，按评论 ID 去重；评论中的图片、表情等非文本内容以文字标记或链接表示，不加入正文媒体。
 - 酷安、虎扑、豆瓣、V2EX、稀土掘金、Gitee、GitLab 与 Pixiv 在点赞数未知时省略该字段，消息中显示 `-`，其余平台按接口返回值展示。缩写赞数与相对时间保留平台原文。
@@ -122,7 +122,7 @@ x/player/wbi/playurl（WBI 签名）
 
 ### PGC 番剧
 
-番剧不复用 UGC 链路。入口为 `ep_id` 或 `season_id`；仅有 `season_id` 时，先确定首个可播放的 episode。
+番剧使用独立的详情与播放接口。入口为 `ep_id` 或 `season_id`，只有 `season_id` 时先确定首集。投稿与番剧共用播放候选选择逻辑，优先使用合流地址，保留已取得的 DASH 音视频流。取流失败时保留可用的作品资料、封面和访问提示。
 
 ```text
 ep_id / season_id
@@ -178,11 +178,11 @@ opus_id
 ### 取数流程
 
 ```text
-v.douyin.com / douyin.com
+v.douyin.com / douyin.com / iesdouyin.com
   ↓
-HEAD 展开，失败时改用 GET
+短链通过 HEAD 展开，未取得作品地址时回退 GET
   ↓
-判断 video、note 或 slides
+识别 video、note、slides 路径或 modal_id、aweme_id、item_id 参数
   ↓
 douyin.com/aweme/v1/web/aweme/detail/
 （open.douyin.com 来源上下文 + 最小参数）
@@ -193,6 +193,8 @@ douyin.com/aweme/v1/web/aweme/detail/
                          ↓
                     读取 window._ROUTER_DATA
 ```
+
+直链使用作品路径或指定编号，无需访问跳转页。用户主页上的用户编号不作为作品编号。详情有效但媒体缺失时保留正文和已取得的热评。
 
 首选路径以 `open.douyin.com` 来源上下文和作品 ID 等最小参数请求 Web 详情接口，不依赖 Cookie 或签名，响应须再次校验作品 ID。该路径不可用时，改用 `a_bogus` 签名与短生命周期 `ttwid` 会话，在会话失效、响应非 JSON 或目标不匹配时进行有界重试。两条详情路径均失败时，回退到 slidesinfo 接口或移动分享页；分享页体量较小且通常包含 `window._ROUTER_DATA`，作为末级数据源。
 
@@ -397,7 +399,7 @@ App 播放接口返回 HTTP 200 空正文时，从剧集详情的 `accessible_ep
 
 ### 链接范围与取数流程
 
-同一笔记按首次出现的位置排序，优先使用带非空 `xsec_token` 的分享链接。不同短链区分大小写。展开后按笔记 ID 去重。仅文本模式保留没有可下载媒体的笔记。
+同一笔记按首次出现的位置排序，优先使用带非空 `xsec_token` 的分享链接。不同短链区分大小写。展开后按笔记 ID 去重。需要媒体但首选页没有可下载地址时，再尝试原始分享页。两页均无媒体时保留已核验的笔记正文、热评和访问提示。仅文本模式在取得笔记后即可返回。
 
 支持 `xhslink.com` / `xhslink.cn` 短链与 `xiaohongshu.com` / `rednote.com` 笔记页，覆盖短链跳转至 RedNote 和 RedNote 笔记直链。按主机名识别短链，展开后沿用正式笔记页的路径与笔记身份校验；解析器需兼容移动端与 PC 端两套状态树。
 

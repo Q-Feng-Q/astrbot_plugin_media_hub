@@ -26,7 +26,7 @@
     download: ["下载与缓存", "download", "限制文件大小和时长，管理并发下载和共享缓存。"],
     proxy: ["网络代理", "globe", "指定需要使用代理的请求，未选中的用途保持直连。"],
     media_relay: ["媒体中转", "relay", "让协议端通过临时链接取得媒体文件。"],
-    admin: ["管理与调试", "tune", "管理缓存清理命令和详细日志。"],
+    admin: ["管理与调试", "tune", "开启调试并保存后，再发一次分享链接。在 AstrBot 日志中搜索「媒体解析中枢」或消息标记里的编号。"],
   };
   const channelFor = { bilibili_enhanced: "bilibili", wechat: "wechat", steam: "steam", pixiv: "pixiv" };
   const modePath = "message.packing.mode";
@@ -132,7 +132,7 @@
   // 平台开关独立于输出内容。暂停不删除原来的文字和媒体偏好。
   const outputLabels = { both: "文本和媒体", text: "仅文本", media: "仅媒体", video: "视频直发，帖子图文" };
   const modeIcons = ["single", "merge", "auto"];
-  const modeDescriptions = ["正文、媒体和译文分开发", "将结果放进一条转发消息", "达到指定数量再合并"];
+  const modeDescriptions = ["正文、评论、媒体依次发", "将结果放进一条转发消息", "达到指定数量再合并"];
   const modeLabels = ["逐条发送", "合并转发", "按条件合并"];
   const platformIcons = {
     bilibili: ["#fb7299", "tv"], douyin: ["#202238", "music"], kuaishou: ["#ff6428", "camera"],
@@ -169,6 +169,38 @@
     // 旧版通过同时取消文本和富媒体来关闭平台。
     if (on && !outputOf(id)) setOutput(id, "both");
     setMembership("disabled_platforms", id, !on);
+  }
+  function refreshOutputSummary() {
+    const items = platforms.filter(({ id }) => enabled(id));
+    const { media_display: media, text_metadata: text, hot_comments: hot } = draft.message;
+    const full = items.filter(({ id }) => outputOf(id) === "both").length;
+    const withText = items.filter(({ id }) => outputKey("text_platforms", id));
+    const commentPlatforms = fieldIndex.get("message.hot_comments.excluded").options;
+    const canComment = withText.some(({ id }) => commentPlatforms.includes(id) && !hot.excluded?.includes(id));
+    const video = media.video_cover_only ? "仅视频封面" : media.video_send_mode === "文件" ? "逐条发视频文件" : "逐条发可播放视频";
+    const fields = withText.length && text.fields?.includes("body") ? "含正文" : "隐藏正文";
+    const comments = canComment && hot.count > 0 ? `最多 ${hot.count} 条热评` : "不发热评";
+    const hasVideo = items.some(({ id, video }) => video && outputKey("media_platforms", id));
+    $("outputSummary").textContent = items.length ?
+      [`${full}/${items.length} 个已开启平台同时发文本和媒体`, fields, comments, hasVideo && video].filter(Boolean).join(" · ") :
+      "请先开启需要解析的平台";
+    $("fullOutput").disabled = !items.length;
+  }
+  async function restoreFullOutput() {
+    const items = platforms.filter(({ id }) => enabled(id));
+    if (!items.length) return;
+    const count = fieldIndex.get("message.hot_comments.count").default;
+    if (!await confirmAction("恢复完整输出", `所有已开启的 ${items.length} 个平台将恢复文本和媒体，显示全部正文字段及可用热评（至少配置 ${count} 条）。逐条发送优先使用视频和音频文件，同时恢复正文配图与图集音乐。已关闭的平台保持关闭，发送方式和 AI 设置不变。`, "应用到草稿")) return;
+    for (const item of items) setOutput(item.id, "both");
+    const { media_display: media, text_metadata: text, hot_comments: hot } = draft.message;
+    text.fields = [...fieldIndex.get("message.text_metadata.fields").options];
+    text.share_cover = true;
+    hot.excluded = (hot.excluded || []).filter(id => !enabled(id));
+    hot.count = Math.max(Number(hot.count) || 0, count);
+    Object.assign(media, { video_cover_only: false, video_send_mode: "文件", audio_send_mode: "文件",
+      interleave_images: true, send_douyin_music: true });
+    renderView();
+    notice(changes.length ? "已恢复完整输出，保存后生效。" : "当前已是完整输出。", "success");
   }
   function modeOf(id) {
     return get(draft, `${customModePath}.${id}`) || "跟随全局";
@@ -212,7 +244,7 @@
     $("view").innerHTML = `
       <section class="card send-card" id="defaultMode">
         <div class="card-title"><h2>默认发送方式</h2>
-          <button class="link" type="button" data-jump="message.media_display">图片与音频设置${icon("right", 15)}</button></div>
+          <button class="link" type="button" data-jump="message.media_display">媒体格式设置${icon("right", 15)}</button></div>
         <div class="modes" role="radiogroup" aria-label="默认发送方式">
           ${modes.map((v, i) => `<label class="mode">
             <input type="radio" name="sendMode" value="${escape(v)}" ${globalMode() === i ? "checked" : ""}>
@@ -227,7 +259,13 @@
           }).join("")}</div>
           <p id="thresholdHint"></p>
         </div>
-        <div class="mode-hint">${icon("info", 16)}<span>合并转发适用于 OneBot v11，其他适配器逐条发送。音频、文件和超过阈值的大视频单独发送。</span></div>
+        <div class="output-summary">
+          <span id="outputSummary"></span>
+          <button type="button" class="link" id="fullOutput">${icon("refresh", 15)}恢复完整输出</button>
+        </div>
+        <div class="mode-hint">${icon("info", 16)}<span>OneBot v11 合并时嵌入可播放视频，音频和大视频单独发送。其他适配器逐条发送。</span>
+          <button type="button" class="link" data-jump="admin.debug">${draft.admin.debug ? "调试已开启" : "排查未响应"}${icon("right", 14)}</button>
+        </div>
       </section>
       <section class="card platform-card">
         <div class="platform-toolbar">
@@ -260,6 +298,7 @@
     const items = matchedPlatforms();
     const on = platforms.filter(item => enabled(item.id)).length;
     $("enabledCount").textContent = `已开启 ${on} / ${platforms.length}`;
+    refreshOutputSummary();
     $("noPlatforms").hidden = on !== 0;
     $("bulkCount").textContent = `应用于筛选出的 ${items.length} 个平台`;
     $("bulk").querySelectorAll("button").forEach(el => el.disabled = !items.length);
@@ -377,7 +416,14 @@
         ${paused ? `<div class="notice info">${icon("info")}<span>此平台已关闭，开启解析后以下设置才会生效。</span>
           <button type="button" class="link" data-jump="platform:${channel}">前往开启</button></div>` : ""}
         ${active === "message" ? '<button class="link shortcut" type="button" data-jump="message.packing.mode">调整默认发送方式 →</button>' : ""}
-        ${renderGroup(active)}`;
+        ${renderGroup(active)}
+        ${active === "admin" ? `<section class="card trace-guide">
+          <h2>调试消息示例</h2>
+          <p>【媒体解析中枢】#a13f02 开始</p>
+          <small>正文、评论和媒体在两条标记之间发送。</small>
+          <p>【媒体解析中枢】#a13f02 结束 · 解析成功 1/1，已发送结果 · 2.30 秒</p>
+          <small>没有开始日志时，检查 AstrBot 是否收到这条消息、当前会话是否启用插件。只有开始日志时，按编号查看最后完成的步骤。</small>
+        </section>` : ""}`;
     }
     updateStatus();
   }
@@ -413,7 +459,7 @@
       const condition = field && dependency(field);
       if (condition) {
         const parent = fieldIndex.get(condition.target);
-        const action = typeof condition.value === "boolean" ? `开启「${parent.description}」` :
+        const action = typeof condition.value === "boolean" ? `${condition.value ? "开启" : "关闭"}「${parent.description}」` :
           `将「${parent.description}」设为「${condition.value}」`;
         notice(`请先${action}，再调整「${field.description}」。`);
         path = condition.target;
@@ -435,6 +481,7 @@
     panel.hidden = !query;
     if (!query || !draft) return;
     const rows = [];
+    if ("完整输出 恢复完整输出".includes(query)) rows.push(["section:parsers", "恢复完整输出", "平台解析 · 默认发送方式"]);
     for (const item of platforms) {
       if (item.search.includes(query)) rows.push([`platform:${item.id}`, item.name, "平台解析 · " + (enabled(item.id) ? "已开启" : "已关闭")]);
     }
@@ -537,7 +584,8 @@
     if (!event.target.closest(".global-search")) $("matches").hidden = true;
     if (!target || pending) return;
     const data = target.dataset;
-    if (data.nav) switchSection(data.nav);
+    if (target.id === "fullOutput") await restoreFullOutput();
+    else if (data.nav) switchSection(data.nav);
     else if (data.jump) {
       if (data.jump.startsWith("section:")) switchSection(data.jump.slice(8));
       else jumpTo(data.jump);

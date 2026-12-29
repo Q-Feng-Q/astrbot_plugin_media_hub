@@ -175,7 +175,7 @@ astrbot_plugin_media_hub/
 - 所有平台均为 `关闭` 时：普通消息不进入解析，但管理员清缓存命令仍在停用检查之前处理。
 - 多链接消息通过触发、平台和频率检查后，在解析前发送一次开场语。ZIP 归档单独使用 `message.opening.archive_content`。
 
-`message.hot_comments.count` 默认 `3`，控制各支持平台的热评条数；已接入的 29 个平台默认可用，使用 `message.hot_comments.excluded` 排除指定平台。解析器工厂统一结合平台输出模式与热评开关计算有效数量，关闭平台热评或选择 `仅富媒体` 时传入 `0`，不发起热评请求。
+`message.hot_comments.count` 默认 `5`，控制各支持平台的热评条数；已接入的 29 个平台默认可用，使用 `message.hot_comments.excluded` 排除指定平台。解析器工厂统一结合平台输出模式与热评开关计算有效数量，关闭平台热评或选择 `仅富媒体` 时传入 `0`，不发起热评请求。
 
 `parsers.text_platforms`、`parsers.media_platforms` 决定各平台发哪些内容，`parsers.video_without_text` 对同时勾选两者的平台启用视频直发。
 
@@ -202,6 +202,8 @@ V2EX 的 `likes` 表示感谢数。匿名回复接口按楼层返回，分页参
 - `按条件聚合`：统计真正进入合并转发的图片、视频、文本和翻译节点，任一数量达到 `message.packing.thresholds` 对应阈值时使用消息集合；单独发送的大媒体不参与统计。
 
 `message.packing.thresholds.image_count`、`video_count`、`node_count` 均为非负整数。阈值为 `0` 时表示不按该项触发聚合。
+
+`message.media_display.video_send_mode` 默认为文件。构建节点时以 `Video` 统计视频数量，并在 `LinkBuildMeta.video_attachments` 关联本地视频的 `File`。发送策略确定后，逐条发送优先使用文件，OneBot 合并转发内保留视频。只有直链或协议端明确拒绝文件时使用视频消息。超时或回执不确定时不重发。
 
 `message.quote_user_message` 控制非聚合发送时文本元数据节点是否引用对应的用户消息。媒体节点、热评节点、翻译节点和消息集合不引用用户消息。
 
@@ -377,7 +379,7 @@ video_count + image_count ..                  音频
 
 独立音频使用 `audio_modes`、`audio_sizes`、`audio_status_codes`、`audio_skip_reasons` 与 `audio_size_limit_flags` 回填结果，仅 `local` 或 `skip`；缓存不可用不交由聊天平台直拉源站。下载器核对音频 MIME 与签名，并执行 `download.max_audio_size_mb`（默认 30 MB）及 128 MB 硬上限。音频与图片、视频共同派生有效媒体状态，文件索引供节点、Token、ZIP 与清理统一使用。
 
-`message.media_display.audio_send_mode` 可选语音或文件，默认语音；构建 Record 或 File 后单独发送，不加入合并转发，音频节点不计入条件聚合阈值。原始音频文件发送至少保留 300 秒，中转有效期更长时采用中转有效期；ZIP 包含原音频和访问/试听状态。
+`message.media_display.audio_send_mode` 默认为文件，也可选择语音。构建的 `File` 或 `Record` 单独发送，不加入合并转发，音频节点不计入条件聚合阈值。原始音频文件发送后至少保留 300 秒。中转有效期更长时采用中转有效期。ZIP 包含原音频和访问或试听状态。
 
 每个视频独立决策：
 
@@ -424,7 +426,7 @@ video_count + image_count ..                  音频
 - 优先使用插件配置 `media_relay.callback_url`；为空时回退 AstrBot 全局 `callback_api_base`。
 - 注册失败不会改变媒体模式，节点层会回退本地文件。
 - 文本元数据渲染生成的 PNG 不属于媒体索引，但在中转开启时会单独注册，并与媒体文件使用相同 TTL。
-- 只要本次至少一个文件成功注册 Token，`main.py` 就按 `media_relay.ttl` 延迟清理本次文件；仅打开中转开关但全部注册失败不会延迟。原始音频文件发送会独立触发至少 300 秒的保留期，延迟任务受插件生命周期管理。
+- 只要本次至少一个文件成功注册 Token，`main.py` 就按 `media_relay.ttl` 延迟清理本次文件；仅打开中转开关但全部注册失败不会延迟。本地视频或原始音频文件发送会独立触发至少 300 秒的保留期，延迟任务受插件生命周期管理。
 
 ### 2.7 消息适配器 `core/message_adapter/`
 
@@ -535,7 +537,7 @@ ZIP 命令?
   ↓
 finally 清理 metadata.file_paths、节点文件和渲染图片，并收束翻译任务
   ├─ ZIP -> 源媒体立即清理，已发送 ZIP 保留至少 300 秒
-  ├─ 普通音频文件发送 -> 本次文件保留 max(300, media_relay.ttl) 秒
+  ├─ 本地视频或原始音频文件发送 -> 本次文件保留 max(300, media_relay.ttl) 秒
   ├─ 至少一个文件成功注册 Token -> 延迟 media_relay.ttl 秒
   └─ 其余 -> 立即清理
 ```
@@ -635,7 +637,7 @@ MessageSender.send_results()
 
 ```text
 metadata.file_paths + build_result.temp_files + build_result.video_files + 渲染图片
-  ├─ 普通音频文件发送 -> _schedule_delayed_cleanup(files, max(300, ttl))
+  ├─ 本地视频或原始音频文件发送 -> _schedule_delayed_cleanup(files, max(300, ttl))
   ├─ 成功注册至少一个 Token -> _schedule_delayed_cleanup(files, ttl)
   └─ 其余 -> cleanup_files()
 ```
@@ -755,7 +757,7 @@ cache_marker.stamp_subdir() 写 .astrbot_media_parser
 发送
   ↓
 main.py finally 统一清理本次文件
-  ├─ 成功注册 Token / 原始音频文件发送 -> 按对应保留期延迟清理
+  ├─ 成功注册 Token / 本地视频或原始音频文件发送 -> 按对应保留期延迟清理
   └─ 普通 -> 立即清理
   ↓
 周期扫描 -> 无活跃媒体流程时，在清理锁内 cleanup_expired_marked_in(cache_dir)
@@ -825,6 +827,10 @@ metadata.proxy_url > ConfigManager.proxy.address
 - 外部依赖：DASH/M3U8/图片转换涉及 ffmpeg，TikTok 涉及系统 curl，文本元数据图片渲染依赖 Pillow 和可用中文字体，README 截图依赖 Playwright 与预先安装的 Chromium；超时或取消路径会终止并回收子进程。
 
 ## 六、本地调试与验证
+
+`admin.debug` 默认关闭。开启后 `core/diagnostics.py` 中的 `ParseTrace` 记录本次消息的编号、入口检查、识别、下载、发送与结束原因，不改变 AstrBot 全局日志等级。`admin.debug_chat` 默认开启，仅在调试开启时有效。通过权限检查的链接、分享卡片和显式解析请求会在会话中收到同编号的开始与结束标记。只需日志时可单独关闭会话标记。调试标记不附带原始消息、签名链接或凭据。
+
+`core/parser/message.py` 优先读取当前消息链中的正文和分享目标，必要时从 OneBot 原始消息和 QQ 官方 Ark 字段补全。引用消息只在对应命令或引用触发时读取。`LinkRouter` 在提链前清理零宽字符和转义的斜线，对常见分享域名补全协议。
 
 在仓库根目录执行 `python run_local.py`，按提示输入链接，可检查解析结果并确认是否下载。入口递归发现平台解析器，按固定平台顺序注册；纯音频与仅有 README 截图的结果也进入富媒体下载候选。该入口验证解析与下载，不模拟真实消息平台的发送、登录和权限环境。
 

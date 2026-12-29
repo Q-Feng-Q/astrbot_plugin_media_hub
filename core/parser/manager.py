@@ -409,8 +409,17 @@ class ParserManager:
                 if isinstance(result, SkipParse):
                     logger.debug(f"跳过解析: {url}, 原因: {result}")
                     continue
-                logger.error(f"解析URL失败: {url}, 错误: {result}")
-                metadata_list.append(self._error_metadata(url, parser, str(result)))
+                # TimeoutError 经常没有消息。空字符串会被下游误判为成功。
+                if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
+                    error = "平台请求超时，请稍后重试。"
+                elif isinstance(result, aiohttp.ClientResponseError):
+                    error = f"平台请求失败（HTTP {result.status}）。"
+                elif isinstance(result, aiohttp.ClientError):
+                    error = "无法连接到平台，请检查网络或代理设置。"
+                else:
+                    error = str(result).strip() or f"平台未返回有效内容（{type(result).__name__}）。"
+                logger.error(f"[{parser.name}] 解析失败（{type(result).__name__}）")
+                metadata_list.append(self._error_metadata(url, parser, error))
             elif isinstance(result, BaseException):
                 raise result
             elif result is None:
