@@ -69,7 +69,7 @@ if _plugin_directory.parent.name in {"plugins", "reserved_plugins"}:
 
 @register(
     "astrbot_plugin_media_hub",
-    "Codex",
+    "Q-Feng-Q",
     "聚合解析平台分享内容，发送视频、音频、图片与文本",
     "1.19.0",
 )
