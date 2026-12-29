@@ -114,10 +114,84 @@
         }
     },
     "parsers": {
-        "description": "平台开关与输出模式",
+        "description": "平台解析",
         "type": "object",
-        "hint": "分别选择发送文本和富媒体的平台。两项均未选择的平台关闭解析。",
+        "hint": "在「媒体解析中枢」面板可逐个平台开关解析、选择输出内容及发送方式。",
         "items": {
+            "disabled_platforms": {
+                "description": "暂停解析的平台",
+                "type": "list",
+                "options": [
+                    "bilibili",
+                    "douyin",
+                    "kuaishou",
+                    "acfun",
+                    "hongguo",
+                    "netease",
+                    "ximalaya",
+                    "weibo",
+                    "xiaohongshu",
+                    "xianyu",
+                    "toutiao",
+                    "xiaoheihe",
+                    "xueqiu",
+                    "coolapk",
+                    "wechat",
+                    "zhihu",
+                    "tieba",
+                    "nga",
+                    "hupu",
+                    "douban",
+                    "v2ex",
+                    "juejin",
+                    "csdn",
+                    "cnblogs",
+                    "gitee",
+                    "tiktok",
+                    "youtube",
+                    "steam",
+                    "twitter",
+                    "pixiv",
+                    "github",
+                    "gitlab"
+                ],
+                "labels": [
+                    "B站",
+                    "抖音",
+                    "快手",
+                    "AcFun",
+                    "红果短剧",
+                    "网易云音乐",
+                    "喜马拉雅",
+                    "微博",
+                    "小红书",
+                    "闲鱼",
+                    "今日头条",
+                    "小黑盒",
+                    "雪球",
+                    "酷安",
+                    "微信",
+                    "知乎",
+                    "百度贴吧",
+                    "NGA",
+                    "虎扑",
+                    "豆瓣",
+                    "V2EX",
+                    "稀土掘金",
+                    "CSDN",
+                    "博客园",
+                    "Gitee",
+                    "TikTok",
+                    "YouTube",
+                    "Steam",
+                    "Twitter/X",
+                    "Pixiv",
+                    "GitHub",
+                    "GitLab"
+                ],
+                "default": [],
+                "hint": "暂停后不再识别或下载该平台的新链接。取消暂停可沿用原来的输出选择。未勾选文本和媒体的平台也不会解析。"
+            },
             "text_platforms": {
                 "description": "发送文本的平台",
                 "type": "list",
@@ -564,7 +638,7 @@
                             "render_to_image": true,
                             "show_render_details": true
                         },
-                        "hint": "开启后每条解析结果的基础文本、热评和翻译分别渲染为独立图片，并在各自原本的位置发送，不再合并为一张；可与长图自动分页同时使用。",
+                        "hint": "开启后正文、热评、译文分别渲染。关闭时按每条链接合成一张卡片，长内容可分页。",
                         "default": false
                     }
                 }
@@ -622,8 +696,9 @@
                     "count": {
                         "description": "热评条数",
                         "type": "int",
-                        "hint": "填 0 不获取热评；大于 0 后按平台开关选择来源。实际数量受平台公开范围、分页和风控限制，可能少于设置值。",
-                        "default": 3
+                        "hint": "每条作品获取的热评数量。填 0 时不请求热评，实际条数可能受平台限制。",
+                        "default": 3,
+                        "min": 0
                     },
                     "excluded": {
                         "description": "不显示热评的平台",
@@ -714,7 +789,11 @@
                         ],
                         "condition": {
                             "enable": true
-                        }
+                        },
+                        "items": {
+                            "type": "int"
+                        },
+                        "maxItems": 5
                     },
                     "strategy": {
                         "description": "回应策略",
@@ -734,12 +813,13 @@
             "opening": {
                 "description": "发送行为：开场语",
                 "type": "object",
-                "hint": "每条通过触发与频率限制的可解析链接开始解析时发送一次；归档命令使用单独的打包文本。",
+                "hint": "一条消息中只要有可解析的链接，就在通过频率限制后提示一次。ZIP 归档使用独立提示。",
                 "items": {
                     "enable": {
                         "description": "发送开场语",
                         "type": "bool",
-                        "default": false
+                        "default": false,
+                        "hint": "关闭后直接发送解析结果。"
                     },
                     "content": {
                         "description": "开场语内容",
@@ -761,19 +841,25 @@
                 }
             },
             "packing": {
-                "description": "发送行为：消息聚合",
+                "description": "发送方式",
                 "type": "object",
-                "hint": "控制是否使用合并转发消息；ZIP 归档独立于此设置。NapCat 存在兼容问题，请按需启用。",
+                "hint": "合并转发适用于 OneBot v11。其他适配器逐条发送。音频、大视频和 ZIP 文件单独发送。",
                 "items": {
                     "mode": {
-                        "description": "聚合模式",
+                        "description": "默认发送方式",
                         "type": "string",
                         "options": [
                             "不聚合",
                             "全部聚合",
                             "按条件聚合"
                         ],
-                        "default": "不聚合"
+                        "default": "不聚合",
+                        "labels": [
+                            "逐条发送",
+                            "合并转发",
+                            "按条件合并"
+                        ],
+                        "hint": "按条件合并时，图片数、视频数或消息节点数达到任一启用的阈值即可合并。"
                     },
                     "zip_command": {
                         "description": "旧归档命令（自动迁移）",
@@ -784,7 +870,7 @@
                     "thresholds": {
                         "description": "按条件聚合阈值",
                         "type": "object",
-                        "hint": "仅在选择“按条件聚合”时生效；0 = 不按该项触发。",
+                        "hint": "图片、视频或节点数达到任一启用的阈值时合并。填 0 会停用该项。",
                         "condition": {
                             "mode": "按条件聚合"
                         },
@@ -793,19 +879,22 @@
                                 "description": "图片数量",
                                 "type": "int",
                                 "hint": "图片总数达到该值时聚合；0 = 不按图片数触发",
-                                "default": 3
+                                "default": 3,
+                                "min": 0
                             },
                             "video_count": {
                                 "description": "视频数量",
                                 "type": "int",
                                 "hint": "视频总数达到该值时聚合；0 = 不按视频数触发",
-                                "default": 2
+                                "default": 2,
+                                "min": 0
                             },
                             "node_count": {
                                 "description": "节点数量",
                                 "type": "int",
                                 "hint": "文本、图片和视频节点总数达到该值时聚合；0 = 不按节点数触发",
-                                "default": 5
+                                "default": 5,
+                                "min": 0
                             }
                         }
                     },
@@ -822,6 +911,335 @@
                         "default": 4000,
                         "condition": {
                             "show_details": true
+                        },
+                        "min": 1,
+                        "max": 4000
+                    },
+                    "platform_modes": {
+                        "description": "各平台发送方式",
+                        "type": "object",
+                        "hint": "跟随全局使用上方的默认发送方式。相邻且发送方式相同的链接按原顺序处理。",
+                        "items": {
+                            "bilibili": {
+                                "description": "B站",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "douyin": {
+                                "description": "抖音",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "kuaishou": {
+                                "description": "快手",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "acfun": {
+                                "description": "AcFun",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "hongguo": {
+                                "description": "红果短剧",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "netease": {
+                                "description": "网易云音乐",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "ximalaya": {
+                                "description": "喜马拉雅",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "weibo": {
+                                "description": "微博",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "xiaohongshu": {
+                                "description": "小红书",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "xianyu": {
+                                "description": "闲鱼",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "toutiao": {
+                                "description": "今日头条",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "xiaoheihe": {
+                                "description": "小黑盒",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "xueqiu": {
+                                "description": "雪球",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "coolapk": {
+                                "description": "酷安",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "wechat": {
+                                "description": "微信",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "zhihu": {
+                                "description": "知乎",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "tieba": {
+                                "description": "百度贴吧",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "nga": {
+                                "description": "NGA",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "hupu": {
+                                "description": "虎扑",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "douban": {
+                                "description": "豆瓣",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "v2ex": {
+                                "description": "V2EX",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "juejin": {
+                                "description": "稀土掘金",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "csdn": {
+                                "description": "CSDN",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "cnblogs": {
+                                "description": "博客园",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "gitee": {
+                                "description": "Gitee",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "tiktok": {
+                                "description": "TikTok",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "youtube": {
+                                "description": "YouTube",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "steam": {
+                                "description": "Steam",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "twitter": {
+                                "description": "Twitter/X",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "pixiv": {
+                                "description": "Pixiv",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "github": {
+                                "description": "GitHub",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            },
+                            "gitlab": {
+                                "description": "GitLab",
+                                "type": "string",
+                                "options": [
+                                    "跟随全局",
+                                    "逐条发送",
+                                    "合并转发"
+                                ],
+                                "default": "跟随全局"
+                            }
                         }
                     }
                 }
@@ -841,7 +1259,9 @@
                         "description": "归档媒体总大小上限（MB）",
                         "type": "float",
                         "hint": "仅在填写归档命令后有作用。所有待归档媒体总大小超过该值时拒绝创建 ZIP；有效范围 1–4096 MB。",
-                        "default": 1024.0
+                        "default": 1024.0,
+                        "min": 1,
+                        "max": 4096
                     }
                 }
             },
@@ -891,7 +1311,7 @@
                 "description": "总结 B 站视频字幕",
                 "type": "bool",
                 "default": false,
-                "hint": "开启后读取公开字幕并调用上方配置的模型总结。请配置可用模型提供商；无可用字幕时跳过，不影响原解析结果。"
+                "hint": "使用公开字幕生成摘要。需在「消息显示内容」中选中总结，并配置可用模型。排除 B 站或无可用字幕时跳过。"
             },
             "summary_exclusions": {
                 "description": "排除范围",
@@ -1176,13 +1596,15 @@
                         "description": "最多解析次数",
                         "type": "int",
                         "hint": "同一标准链接在时间窗内最多解析的次数；0 = 不限制",
-                        "default": 0
+                        "default": 0,
+                        "min": 0
                     },
                     "window_seconds": {
                         "description": "时间窗秒数",
                         "type": "int",
                         "hint": "必须大于 0；填 0 会关闭此限制。只统计该秒数内的记录，也用于自动裁剪持久化记录。",
-                        "default": 3600
+                        "default": 3600,
+                        "min": 0
                     }
                 }
             },
@@ -1195,13 +1617,15 @@
                         "description": "最多解析次数",
                         "type": "int",
                         "hint": "同一用户在时间窗内最多解析的链接数；0 = 不限制",
-                        "default": 0
+                        "default": 0,
+                        "min": 0
                     },
                     "window_seconds": {
                         "description": "时间窗秒数",
                         "type": "int",
                         "hint": "必须大于 0；填 0 会关闭此限制。只统计该秒数内的记录，也用于自动裁剪持久化记录。",
-                        "default": 3600
+                        "default": 3600,
+                        "min": 0
                     }
                 }
             }
@@ -1267,7 +1691,8 @@
                         "condition": {
                             "enable": true
                         },
-                        "default": 1440
+                        "default": 1440,
+                        "min": 1
                     },
                     "request_cooldown_minutes": {
                         "description": "请求冷却（分钟）",
@@ -1276,7 +1701,8 @@
                         "condition": {
                             "enable": true
                         },
-                        "default": 1440
+                        "default": 1440,
+                        "min": 1
                     },
                     "command": {
                         "description": "主动更新 Cookie 指令",
@@ -1340,7 +1766,8 @@
                 "description": "视频大小上限（MB）",
                 "type": "float",
                 "hint": "普通视频先预检；DASH/M3U8 下载后按实际大小兜底；填 0 不限制。",
-                "default": 300.0
+                "default": 300.0,
+                "min": 0
             },
             "max_video_duration_seconds": {
                 "description": "视频时长上限（秒）",
@@ -1353,7 +1780,8 @@
                 "description": "音频大小上限（MB）",
                 "type": "float",
                 "hint": "音频下载前和下载过程中均检查；默认 30 MB，填 0 仅保留 128 MB 安全上限。聊天平台可能有更小的大小或时长限制。",
-                "default": 30.0
+                "default": 30.0,
+                "min": 0
             },
             "show_details": {
                 "description": "展开缓存与高级下载设置",
@@ -1377,7 +1805,9 @@
                 "default": 5,
                 "condition": {
                     "show_details": true
-                }
+                },
+                "min": 1,
+                "max": 20
             },
             "video_duration_limit_reply": {
                 "description": "视频时长超限提示",
@@ -1395,7 +1825,9 @@
                 "default": 100.0,
                 "condition": {
                     "show_details": true
-                }
+                },
+                "min": 0,
+                "max": 100
             }
         }
     },
@@ -1480,7 +1912,8 @@
                 "condition": {
                     "enable": true
                 },
-                "default": 300
+                "default": 300,
+                "min": 30
             }
         }
     },

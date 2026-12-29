@@ -18,7 +18,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.star.filter.event_message_type import EventMessageType
 
 from .core.parser import ParserManager
-from .core.parser.utils import extract_url_from_card_data
+from .core.parser.utils import extract_urls_from_card_data
 from .core.downloader import DownloadManager
 from .core.storage import (
     cleanup_expired_marked_in,
@@ -35,14 +35,13 @@ from .core.metadata_visibility import text_metadata_field_enabled
 from .core.parser.platform.steam import fetch_developer_profile
 from .core.message_adapter.body_links import collect_body_links
 from .core.message_adapter.rich_card import build_card_content, comment_node_blocks, text_card_blocks
-from .core.message_adapter.sender import MessageDeliveryError, MessageSender
+from .core.message_adapter.sender import MessageSender
 from .core.message_adapter.shared_images import SharedImageDelivery
 from .core.message_adapter.node_builder import (
     build_all_nodes,
     build_text_node,
     build_translation_nodes_for_all,
     collect_text_metadata,
-    summarize_node_counts,
     strip_text_metadata_nodes,
 )
 from .core.message_adapter.text_renderer import ensure_render_fonts, render_text_metadata_images
@@ -72,12 +71,13 @@ if _plugin_directory.parent.name in {"plugins", "reserved_plugins"}:
     "astrbot_plugin_media_hub",
     "Codex",
     "聚合解析平台分享内容，发送视频、音频、图片与文本",
-    "1.18.0",
+    "1.19.0",
 )
 class VideoParserPlugin(Star):
     def __init__(self, context: Context, config: dict):
         super().__init__(context)
         self.logger = logger
+        self.config = config
 
         self.config_manager = ConfigManager(config)
         cfg = self.config_manager
@@ -136,6 +136,9 @@ class VideoParserPlugin(Star):
             command=cfg.bilibili.admin_cookie_update_command,
         )
         self._start_expired_cache_cleanup()
+        from .core.webui import register_webui
+
+        register_webui(self)
 
     async def initialize(self) -> None:
         """仅启用文本图片时准备本地字体，必要时补全默认资源。"""
@@ -303,23 +306,26 @@ class VideoParserPlugin(Star):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._cleanup_tasks.clear()
 
-    def _extract_urls_from_json_cards(self, event: AstrMessageEvent) -> list[str]:
-        try:
-            messages = event.get_messages()
-            if not messages:
-                return []
-            urls: list[str] = []
-            seen = set()
-            for component in messages:
-                url = extract_url_from_card_data(getattr(component, "data", None))
-                if url and url not in seen:
-                    seen.add(url)
-                    urls.append(url)
-            return urls
-        except (AttributeError, IndexError, TypeError) as e:
-            if self.config_manager.admin.debug_mode:
-                self.logger.debug(f"提取JSON卡片链接失败: {e}")
-            return []
+    @staticmethod
+    def _message_with_cards(components, text: str) -> str:
+        """直接消息和引用消息共用提取流程，按原始消息段顺序保留图文卡片链接。"""
+        parts = []
+        has_card = False
+        for component in components or ():
+            if isinstance(component, Plain):
+                if component.text:
+                    parts.append(component.text)
+                continue
+            urls = extract_urls_from_card_data(getattr(component, "data", None))
+            if urls:
+                parts.extend(urls)
+                has_card = True
+        if not has_card and text and (not parts or "".join(parts) in text):
+            return text
+        # 某些适配器不会把全部文本放入 chain，缺失部分由 message_str 补充。
+        if text and text not in "".join(parts):
+            parts.append(text)
+        return "\n".join(parts)
 
     async def _try_extract_qqofficial_bilibili_links(
         self, event: AstrMessageEvent
@@ -395,17 +401,8 @@ class VideoParserPlugin(Star):
             return [], ""
 
         reply_message_id = str(getattr(reply_comp, "id", "") or "").strip()
-        sources = [reply_comp.message_str or ""]
-        if reply_comp.chain:
-            for comp in reply_comp.chain:
-                if isinstance(comp, Plain):
-                    sources.append(comp.text)
-                    continue
-                card_url = extract_url_from_card_data(getattr(comp, "data", None))
-                if card_url:
-                    sources.append(card_url)
-
-        links = self.parser_manager.extract_all_links("\n".join(sources))
+        source = self._message_with_cards(reply_comp.chain, reply_comp.message_str or "")
+        links = self.parser_manager.extract_all_links(source)
         if links:
             return links, reply_message_id
 
@@ -694,6 +691,8 @@ class VideoParserPlugin(Star):
         build_result.temp_files.extend(paths)
         refs, registered = await self._rendered_image_references(paths, cfg, prefer_local_images)
         pages = [MessageSender._image_from_reference(ref) for ref in refs]
+        if not pages:
+            raise ValueError("未生成可发送的卡片")
         if sender and sender.originals and ((embedded and settings.original_keyword) or links):
             source_files = [originals.get(path, path) for path in embedded] if settings.original_keyword else []
             token = await self._run_blocking_to_completion(sender.originals.save, source_files, links)
@@ -714,88 +713,62 @@ class VideoParserPlugin(Star):
         return registered
 
     async def _render_text_metadata_output(
-        self,
-        build_result,
-        translation_nodes,
-        cfg,
-        metadata_list=(), session=None, sender=None, prefer_local_images=False,
-    ) -> tuple[list[str], bool]:
-        """将文本节点渲染为图片，失败时保留原文本节点。
+        self, build_result, cfg, metadata_list, session, sender, prefer_local_images=False,
+    ) -> bool:
+        """逐链接排版，避免不同平台的正文或译文被合成同一张卡片。"""
+        settings = cfg.message.text_metadata
+        if not settings.render_to_image:
+            return False
 
-        分享卡和图文长图逐链接绘制；开启分区渲染时，基础文本、热评与翻译
-        各自在原位置渲染。其余链接与翻译合并渲染，由发送阶段前置发送。
-
-        Returns:
-            合并渲染图片的路径或 Token URL（按页排列），以及是否登记了文件 Token。
-        """
-        if not getattr(cfg.message.text_metadata, "render_to_image", False):
-            return [], False
-
-        separate = getattr(cfg.message.text_metadata, "render_separate_sections", False)
+        separate = settings.render_separate_sections
         relay_registered = False
-        comments = {}
-        for link_meta in build_result.link_metadata:
-            idx = link_meta.get("metadata_index", 0)
-            metadata = metadata_list[idx] if metadata_list else {}
-            comments.update(comment_node_blocks(link_meta, metadata))
-            share = getattr(cfg.message.text_metadata, "render_layout", "文字卡") == "分享卡"
-            if (metadata and not metadata.get("error") and metadata.get("_enable_text_metadata", True)
-                    and (share or link_meta.get("inline_images"))):
-                translations = translation_nodes[idx] if idx < len(translation_nodes or []) else []
+        for link in build_result.link_metadata:
+            metadata = metadata_list[link["metadata_index"]]
+            nodes = link["link_nodes"]
+            translations = link["translations"]
+            comments = comment_node_blocks(link, metadata)
+            if (not metadata.get("error") and metadata.get("_enable_text_metadata", True)
+                    and (settings.render_layout == "分享卡" or link["inline_images"])):
                 try:
                     registered = await self._render_link_card(
-                        link_meta, metadata, translations, session, build_result, cfg, sender, prefer_local_images,
+                        link, metadata, translations, session, build_result, cfg, sender, prefer_local_images,
                     )
-                    relay_registered = relay_registered or registered
+                    relay_registered |= registered
                     if not separate:
                         continue
                 except (ImportError, OSError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:
                     self.logger.warning(f"图文渲染失败，保留配图并使用文字版式：{exc}")
-            if not separate and not link_meta.get("preserve_order"):
+
+            if separate or link["preserve_order"]:
+                relay_registered |= await self._render_nodes_in_place(
+                    nodes, build_result, cfg, link["section_starts"] if separate else (),
+                    link, prefer_local_images, comments,
+                )
+                if translations:
+                    relay_registered |= await self._render_nodes_in_place(
+                        translations, build_result, cfg, prefer_local_images=prefer_local_images,
+                    )
                 continue
-            if await self._render_nodes_in_place(
-                link_meta["link_nodes"],
-                build_result,
-                cfg,
-                link_meta.get("section_starts", []) if separate else (),
-                link_meta,
-                prefer_local_images,
-                comments,
-            ):
-                relay_registered = True
-        if separate:
-            for nodes in translation_nodes or []:
-                if await self._render_nodes_in_place(nodes, build_result, cfg, prefer_local_images=prefer_local_images):
-                    relay_registered = True
-            return [], relay_registered
 
-        combined_metadata = [
-            meta for meta in build_result.link_metadata if not meta.get("preserve_order")
-        ]
-        combined_nodes = [meta["link_nodes"] for meta in combined_metadata]
-        try:
-            rendered_paths = await self._render_text_groups([*combined_nodes, *(translation_nodes or [])], cfg, comments)
-        except (
-            ImportError,
-            OSError,
-            RuntimeError,
-            ValueError,
-            asyncio.TimeoutError,
-        ) as exc:
-            self.logger.warning(f"文本元数据图片渲染失败，保留原文本节点: {exc}")
-            return [], relay_registered
-
-        if not rendered_paths:
-            return [], relay_registered
-        build_result.temp_files.extend(rendered_paths)
-        strip_text_metadata_nodes(combined_nodes, translation_nodes)
-        for metadata in combined_metadata:
-            metadata["metadata_text_node"] = None
-        self.logger.debug(f"文本元数据已渲染为图片: {rendered_paths}")
-        references, registered = await self._rendered_image_references(
-            rendered_paths, cfg, prefer_local_images
-        )
-        return references, relay_registered or registered
+            try:
+                paths = await self._render_text_groups([nodes, translations], cfg, comments)
+                build_result.temp_files.extend(paths)
+                if not paths:
+                    continue
+                refs, registered = await self._rendered_image_references(paths, cfg, prefer_local_images)
+                relay_registered |= registered
+                pages = [MessageSender._image_from_reference(ref) for ref in refs]
+            except (ImportError, OSError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:
+                self.logger.warning(f"文字卡渲染失败，保留原文：{exc}")
+                continue
+            if pages:
+                # 渲染成功后再去掉原文。独立图集和文字卡分页分别分组。
+                strip_text_metadata_nodes([nodes], [translations])
+                link["separate_gallery_ids"] = {id(node) for node in nodes if isinstance(node, Image)}
+                nodes[:0] = pages
+                link["metadata_text_node"] = pages[0]
+                link["preserve_order"] = True
+        return relay_registered
 
     def _metadata_has_output_candidate(self, metadata: Dict[str, Any]) -> bool:
         """判断 metadata 在当前输出策略下是否可能构建出节点。"""
@@ -820,7 +793,8 @@ class VideoParserPlugin(Star):
             return rich_enabled and build_text_node(metadata, enable_text_metadata=False) is not None
         if metadata.get("repository_snapshot") and self.config_manager.message.text_metadata.show_summary:
             return True
-        return self.content_summarizer.selected_type(metadata) is not None
+        return (self.content_summarizer.selected_type(metadata) is not None
+                or self.video_summarizer.selected(metadata))
 
     @staticmethod
     def _collect_metadata_files(metadata_list) -> list[str]:
@@ -929,7 +903,7 @@ class VideoParserPlugin(Star):
         content: str,
         link: str,
     ) -> bool:
-        """为一个已接受的解析链接发送开场语。"""
+        """每次通过过滤的解析请求只发送一次开场语。"""
         if not self.config_manager.message.opening.enabled:
             if self.config_manager.admin.debug_mode:
                 self.logger.debug(f"开场语未发送，配置已关闭: {link}")
@@ -957,8 +931,6 @@ class VideoParserPlugin(Star):
         session: aiohttp.ClientSession,
         metadata_list,
         cfg,
-        sender_name: str,
-        sender_id: Any,
         quote_source_message_id: str,
         zip_requested: bool,
         translation_task,
@@ -974,7 +946,6 @@ class VideoParserPlugin(Star):
         build_result = None
         processed_metadata_list = metadata_list
         relay_registered = False
-        text_metadata_images: list[str] = []
         sender = self.message_sender
         prefer_local_images = bool(cfg.download.shared_image_dir and event.get_platform_name() == "aiocqhttp")
         settings = cfg.message.text_metadata
@@ -1101,6 +1072,9 @@ class VideoParserPlugin(Star):
                     for metadata in processed_metadata_list
                 )
 
+            translation_nodes = await self._build_translation_nodes_after_task(
+                translation_task, translation_metadata_list,
+            )
             build_result = build_all_nodes(
                 processed_metadata_list,
                 cfg.download.large_video_threshold_mb,
@@ -1109,14 +1083,10 @@ class VideoParserPlugin(Star):
                 True,
                 audio_send_mode=cfg.message.media_display.audio_send_mode,
                 interleave_images=(cfg.message.media_display.interleave_images or settings.render_to_image),
+                translation_nodes=translation_nodes,
             )
 
-            translation_nodes = await self._build_translation_nodes_after_task(
-                translation_task,
-                translation_metadata_list,
-            )
-
-            if not build_result.all_link_nodes and not any(translation_nodes):
+            if not build_result.link_metadata:
                 await event.send(
                     event.plain_result(
                         "解析完成，但没有可发送的内容，可能是下载失败或媒体不可访问。"
@@ -1137,78 +1107,16 @@ class VideoParserPlugin(Star):
                         meta["metadata_text_node"] = notice
                         break
 
-            (
-                text_metadata_images,
-                rendered_registered,
-            ) = await self._render_text_metadata_output(
-                build_result,
-                translation_nodes,
-                cfg,
-                processed_metadata_list, session, sender, prefer_local_images,
+            relay_registered |= await self._render_text_metadata_output(
+                build_result, cfg, processed_metadata_list, session, sender, prefer_local_images,
             )
-            relay_registered = relay_registered or rendered_registered
-            aggregatable_nodes = [
-                meta["link_nodes"]
-                for meta in build_result.link_metadata
-                if meta.get("is_normal", True)
-            ]
-            aggregatable_nodes.extend(translation_nodes)
-            node_counts = summarize_node_counts(aggregatable_nodes)
-            node_counts["image_count"] += len(text_metadata_images)
-            node_counts["node_count"] += len(text_metadata_images)
-            should_aggregate_nodes = cfg.message.aggregation.should_aggregate_nodes(
-                **node_counts
+            await sender.send_results(
+                event,
+                build_result.link_metadata,
+                aggregation=cfg.message.aggregation,
+                image_send_mode=cfg.message.media_display.image_send_mode,
+                quote_message_id=quote_source_message_id if settings.quote_user_message else "",
             )
-
-            if cfg.admin.debug_mode:
-                self.logger.debug(
-                    f"开始发送结果，消息聚合模式: {cfg.message.aggregation.mode}, "
-                    f"实际聚合: {should_aggregate_nodes}, "
-                    f"图片节点: {node_counts['image_count']}, "
-                    f"视频节点: {node_counts['video_count']}, "
-                    f"总节点: {node_counts['node_count']}"
-                )
-
-            if should_aggregate_nodes:
-                await sender.send_aggregated_results(
-                    event,
-                    build_result.link_metadata,
-                    sender_name,
-                    sender_id,
-                    cfg.download.large_video_threshold_mb,
-                    text_metadata_images=text_metadata_images,
-                    image_send_mode=cfg.message.media_display.image_send_mode,
-                    forward_text_length=cfg.message.aggregation.forward_text_length,
-                )
-            else:
-                await sender.send_individual_results(
-                    event,
-                    build_result.all_link_nodes,
-                    build_result.link_metadata,
-                    quote_user_message=(cfg.message.text_metadata.quote_user_message),
-                    quote_message_id=quote_source_message_id,
-                    text_metadata_images=text_metadata_images,
-                    image_send_mode=cfg.message.media_display.image_send_mode,
-                )
-
-            try:
-                await self.message_sender.send_translation_results(
-                    event,
-                    translation_nodes,
-                    should_aggregate_nodes=should_aggregate_nodes,
-                    sender_name=sender_name,
-                    sender_id=sender_id,
-                    forward_text_length=cfg.message.aggregation.forward_text_length,
-                    image_send_mode=cfg.message.media_display.image_send_mode,
-                )
-            except MessageDeliveryError as exc:
-                self.logger.warning(f"媒体已发送，但翻译结果发送失败: {exc}")
-                try:
-                    await event.send(
-                        event.plain_result("媒体解析中枢已发送，但翻译结果发送失败。")
-                    )
-                except Exception as notify_error:
-                    self.logger.warning(f"发送翻译失败提示失败: {notify_error}")
             if cfg.admin.debug_mode:
                 self.logger.debug("发送完成")
         except ArchiveSizeLimitError as exc:
@@ -1325,8 +1233,8 @@ class VideoParserPlugin(Star):
             prefer_local_images = bool(cfg.download.shared_image_dir and event.get_platform_name() == "aiocqhttp")
             references, _ = await self._rendered_image_references(files, cfg, prefer_local_images)
             images = [MessageSender._image_from_reference(ref) for ref in references]
-            await self.message_sender.send_individual_results(
-                event, [images], image_send_mode=cfg.message.media_display.image_send_mode,
+            await self.message_sender.send_original_images(
+                event, images, image_send_mode=cfg.message.media_display.image_send_mode,
             )
             return True
         finally:
@@ -1435,12 +1343,6 @@ class VideoParserPlugin(Star):
                 self.logger.debug("文本元数据和富媒体均关闭，跳过解析")
             return
 
-        card_urls = self._extract_urls_from_json_cards(event)
-        if card_urls:
-            if cfg.admin.debug_mode:
-                self.logger.debug(f"[media_parser] 从JSON卡片提取到链接: {card_urls}")
-            parse_text = "\n".join([original_message_text, *card_urls])
-
         zip_command = cfg.message.archive.command
         zip_requested = bool(
             zip_command and original_message_text.strip() == zip_command
@@ -1457,6 +1359,10 @@ class VideoParserPlugin(Star):
                 )
                 return
         else:
+            if not cfg.trigger.should_parse(original_message_text):
+                await self.admin_cookie_assist.handle_admin_reply(event, self.bilibili_auth_runtime)
+                return
+            parse_text = self._message_with_cards(event.get_messages(), original_message_text)
             links_with_parser = self.parser_manager.extract_all_links(parse_text)
             found_direct_links = bool(links_with_parser)
             if found_direct_links:
@@ -1487,9 +1393,6 @@ class VideoParserPlugin(Star):
                         event, self.bilibili_auth_runtime
                     )
                     return
-
-        if not zip_requested and not cfg.trigger.should_parse(original_message_text):
-            return
 
         rate_limit_user_key = ParseRecordManager.build_user_key(
             event.get_platform_name(),
@@ -1527,21 +1430,13 @@ class VideoParserPlugin(Star):
             self._reaction_tasks.add(reaction_task)
             reaction_task.add_done_callback(self._reaction_tasks.discard)
         try:
-            if not zip_requested:
-                for link, _parser in links_with_parser:
-                    await self._send_opening_message(
-                        event,
-                        cfg.message.opening.content,
-                        link,
-                    )
-
-            if cfg.admin.debug_mode:
-                self.logger.debug(
-                    f"提取到 {len(links_with_parser)} 个可解析链接: "
-                    f"{[link for link, _ in links_with_parser]}"
+            if not zip_requested and links_with_parser:
+                await self._send_opening_message(
+                    event, cfg.message.opening.content, links_with_parser[0][0],
                 )
 
-            sender_name, sender_id = self.message_sender.get_sender_info(event)
+            if cfg.admin.debug_mode:
+                self.logger.debug(f"提取到 {len(links_with_parser)} 个可解析链接")
 
             timeout = aiohttp.ClientTimeout(total=Config.DEFAULT_TIMEOUT)
             # 保留媒体重定向地址中的签名编码，由 aiohttp 继续处理跳转及跨域认证。
@@ -1549,7 +1444,11 @@ class VideoParserPlugin(Star):
                 timeout=timeout, requote_redirect_url=False
             ) as session:
                 metadata_list = await self.parser_manager.parse_text(
-                    parse_text, session, links_with_parser=links_with_parser
+                    parse_text, session, links_with_parser=links_with_parser,
+                    text_only_platforms=None if zip_requested else {
+                        parser.name for _, parser in links_with_parser
+                        if not cfg.parser_output.output_for_controller(parser.name)[1]
+                    },
                 )
                 if self.parse_record_manager.same_link.enabled:
                     await asyncio.to_thread(
@@ -1608,8 +1507,6 @@ class VideoParserPlugin(Star):
                         session=session,
                         metadata_list=metadata_list,
                         cfg=cfg,
-                        sender_name=sender_name,
-                        sender_id=sender_id,
                         quote_source_message_id=quote_source_message_id,
                         zip_requested=zip_requested,
                         translation_task=translation_task,

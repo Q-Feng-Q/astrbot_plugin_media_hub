@@ -2811,6 +2811,10 @@ class BilibiliParser(BaseVideoParser):
             )
         return result
 
+    async def parse_text_only(self, session, url):
+        async with self.semaphore:
+            return await self.parse_bilibili_minimal(url, session=session, text_only=True)
+
     async def parse(
         self, session: aiohttp.ClientSession, url: str
     ) -> Optional[MediaMetadata]:
@@ -2851,6 +2855,7 @@ class BilibiliParser(BaseVideoParser):
         session: aiohttp.ClientSession = None,
         cookie_header_override: Optional[str] = None,
         enable_hot_comments: bool = True,
+        text_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """解析B站链接，返回视频或动态信息
 
@@ -2876,18 +2881,23 @@ class BilibiliParser(BaseVideoParser):
                     sess,
                     cookie_header_override=cookie_header_override,
                     enable_hot_comments=enable_hot_comments,
+                    text_only=text_only,
                 )
         cookie_header = cookie_header_override
         if cookie_header is None:
             cookie_header = await self._resolve_cookie_header(session)
         if cookie_header:
-            return await self._parse_bilibili_resource(url, session, cookie_header, enable_hot_comments, p)
+            return await self._parse_bilibili_resource(
+                url, session, cookie_header, enable_hot_comments, p, text_only=text_only,
+            )
         async with self._visitor_session(session) as visitor_session:
-            return await self._parse_bilibili_resource(url, visitor_session, "", enable_hot_comments, p)
+            return await self._parse_bilibili_resource(
+                url, visitor_session, "", enable_hot_comments, p, text_only=text_only,
+            )
 
     async def _parse_bilibili_resource(
         self, url: str, session: aiohttp.ClientSession, cookie_header: str,
-        enable_hot_comments: bool, p: Optional[int] = None,
+        enable_hot_comments: bool, p: Optional[int] = None, *, text_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """在已准备的会话中解析目标，动态内嵌视频沿用同一访客或账号。"""
         logger.debug(f"[{self.name}] parse_bilibili_minimal: 开始处理 {url}")
@@ -2927,11 +2937,35 @@ class BilibiliParser(BaseVideoParser):
         access_info: Dict[str, Any] = {}
         comment_oid: Optional[int] = None
         comment_type = 1
+        target_fields = {}
+
+        async def text_result(info):
+            # 仅文本不依赖播放地址，避免不必要的清晰度探测与视频下载。
+            result = {
+                "url": original_url if _is_short_url(original_url) else page_url,
+                **target_fields,
+                **{key: info.get(key) or "" for key in (
+                    "title", "author", "author_name", "author_avatar_url", "desc", "timestamp", "published_at",
+                )},
+                "image_urls": [], "video_urls": [],
+            }
+            if enable_hot_comments:
+                await self._attach_hot_comments_to_result(
+                    session=session, result=result, oid=comment_oid, comment_type=comment_type,
+                    referer=page_url, cookie_header=cookie_header,
+                )
+            return result
+
         if vtype == "ugc":
             logger.debug(
                 f"[{self.name}] parse_bilibili_minimal: 处理UGC视频，分P={p_index}"
             )
             info = await self.get_ugc_info(**ident, session=session, cookie_header=cookie_header)
+            if ident.get("bvid"):
+                target_fields["resolved_url"] = f"https://www.bilibili.com/video/{ident['bvid']}" + (
+                    f"?p={p_index}" if p_index > 1 else ""
+                )
+                target_fields["bilibili_cid"] = self._ugc_page_cid(info.get("pages"), p_index)
             comment_oid_raw = info.get("aid") or ident.get("aid")
             try:
                 comment_oid = (
@@ -2939,6 +2973,8 @@ class BilibiliParser(BaseVideoParser):
                 )
             except (TypeError, ValueError):
                 comment_oid = None
+            if text_only:
+                return await text_result(info)
             try:
                 probe, download_urls = await self._get_ugc_playback(
                     ident, info.get("pages"), p_index, page_url, session, cookie_header,
@@ -2980,6 +3016,8 @@ class BilibiliParser(BaseVideoParser):
                 )
             except (TypeError, ValueError):
                 comment_oid = None
+            if text_only:
+                return await text_result(info)
             access_info = await self._analyze_pgc_access(
                 referer=page_url,
                 session=session,
@@ -3025,6 +3063,7 @@ class BilibiliParser(BaseVideoParser):
         card_fields = {
             key: info[key] for key in ("author_name", "author_avatar_url", "published_at") if info.get(key)
         }
+        card_fields.update(target_fields)
         if not download_urls:
             referer = page_url
             origin = "https://www.bilibili.com"

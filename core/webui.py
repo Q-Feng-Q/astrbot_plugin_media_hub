@@ -1,0 +1,225 @@
+"""媒体解析中枢配置面板。只通过 AstrBot 已认证的插件接口读写设置。"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import json
+import math
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .constants import Config
+from .logger import logger
+
+SCHEMA_PATH = Path(__file__).resolve().parent.parent / "_conf_schema.json"
+
+
+def _load_schema() -> dict[str, Any]:
+    with SCHEMA_PATH.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _copy_visible_config(schema: dict, config: dict) -> dict:
+    """只返回面板可编辑的字段。密钥的占位符永远不含原值。"""
+    visible = {}
+    for key, field in schema.items():
+        if field.get("invisible"):
+            continue
+        value = config.get(key, field.get("default"))
+        if field["type"] == "object":
+            visible[key] = _copy_visible_config(field["items"], value if isinstance(value, dict) else {})
+        elif field.get("secret"):
+            visible[key] = {"configured": bool(value)}
+        else:
+            visible[key] = copy.deepcopy(value)
+    return visible
+
+
+def _validate_value(field: dict, value: Any) -> Any:
+    kind = field["type"]
+    label = field["description"]
+    options = field.get("options", [])
+    if kind == "bool":
+        if type(value) is not bool:
+            raise ValueError(f"{label}需要选择开启或关闭")
+    elif kind in ("int", "float"):
+        if type(value) not in (int, float) or (kind == "int" and type(value) is not int):
+            raise ValueError(f"{label}需要填写{'整数' if kind == 'int' else '数字'}")
+        if abs(value) > 2**53 - 1 or not math.isfinite(value):
+            raise ValueError(f"{label}超出有效范围")
+        bounds = field.get("slider", field)
+        if "min" in bounds and value < bounds["min"]:
+            raise ValueError(f"{label}不能小于 {bounds['min']}")
+        if "max" in bounds and value > bounds["max"]:
+            raise ValueError(f"{label}不能大于 {bounds['max']}")
+        if kind == "float":
+            return float(value)
+    elif kind == "string":
+        if not isinstance(value, str) or (options and value not in options):
+            raise ValueError(f"{label}的值无效")
+    elif kind == "list":
+        if not isinstance(value, list):
+            raise ValueError(f"{label}需要填写列表")
+        if field.get("items", {}).get("type") == "int":
+            if any(type(item) is not int or not 0 < item <= 2**53 - 1 for item in value):
+                raise ValueError(f"{label}只能填写正整数")
+        elif any(not isinstance(item, str) or (options and item not in options) for item in value):
+            raise ValueError(f"{label}包含无效选项")
+        value = list(dict.fromkeys(value))
+        if "maxItems" in field and len(value) > field["maxItems"]:
+            raise ValueError(f"{label}最多填写 {field['maxItems']} 项")
+    else:
+        raise ValueError(f"{label}的配置类型不支持编辑")
+    return value
+
+
+def _merge_submitted(schema: dict, submitted: Any, current: dict) -> dict:
+    """按 schema 合并增量，不触碰隐藏配置、旧版字段和未编辑的凭据。"""
+    if not isinstance(submitted, dict):
+        raise ValueError("配置格式无效")
+    merged = copy.deepcopy(current)
+    for key, raw in submitted.items():
+        field = schema.get(key)
+        if not field or field.get("invisible"):
+            raise ValueError("存在未知或不可编辑的配置项，请刷新面板")
+        if field["type"] == "object":
+            old = current.get(key)
+            merged[key] = _merge_submitted(field["items"], raw, old if isinstance(old, dict) else {})
+            continue
+        if field.get("secret"):
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                continue
+            if isinstance(raw, dict) and len(raw) == 1 and raw.get("clear") is True:
+                merged[key] = ""
+                continue
+        merged[key] = _validate_value(field, raw)
+    return merged
+
+
+def _provider_ids(context) -> list[str]:
+    ids = []
+    try:
+        providers = getattr(context, "get_all_providers", lambda: [])()
+        for provider in providers:
+            try:
+                name = provider.meta().id
+                if isinstance(name, str) and name:
+                    ids.append(name)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+    except Exception as exc:
+        logger.warning(f"无法列出模型提供商，仍可手动输入 ID（{type(exc).__name__}）")
+    return list(dict.fromkeys(ids))
+
+
+async def _save(config, merged: dict) -> None:
+    saver = getattr(config, "save_config_async", None) or getattr(config, "save_config", None)
+    if not callable(saver):
+        raise RuntimeError("当前配置对象不支持持久化")
+    previous = dict(config)
+    config.update(merged)
+    try:
+        result = saver()
+        if inspect.isawaitable(result):
+            result = await result
+        if result is False:
+            raise RuntimeError("配置快照已被其他写入替代")
+    except (Exception, asyncio.CancelledError):
+        if dict(config) == merged:
+            config.clear()
+            config.update(previous)
+        raise
+
+
+async def _reload_plugin(context) -> bool:
+    """新版本使用公开 API。旧版找不到指定插件时可能重载全部，先核对注册表。"""
+    reload_one = getattr(context, "reload_star", None)
+    if not callable(reload_one):
+        lookup = getattr(context, "get_registered_star", None)
+        star = lookup(Config.PLUGIN_NAME) if callable(lookup) else None
+        if not getattr(star, "module_path", None) or getattr(star, "name", None) != Config.PLUGIN_NAME:
+            return False
+        manager = getattr(context, "_star_manager", None)
+        reload_one = getattr(manager, "reload", None)
+        lock = getattr(manager, "_pm_lock", None)
+        if not callable(reload_one) or (lock is not None and lock.locked()):
+            return False
+    result = await reload_one(Config.PLUGIN_NAME)
+    return bool(result[0]) if isinstance(result, tuple) else result is True
+
+
+def register_webui(plugin) -> None:
+    """注册配置读取与保存接口，兼容 AstrBot 插件视图与旧版插件页面。"""
+    register_api = getattr(plugin.context, "register_web_api", None)
+    if not callable(register_api):
+        logger.info("当前 AstrBot 版本不支持插件 Web API")
+        return
+
+    try:
+        from astrbot.api.web import error_response, json_response, request
+
+        async def read_json():
+            return await request.json(default=None)
+    except ImportError:
+        # 4.24 系列的插件页面由 Quart 托管。
+        try:
+            from quart import jsonify, request
+        except ImportError:
+            logger.warning("当前 AstrBot 环境缺少插件 Web API")
+            return
+
+        async def read_json():
+            return await request.get_json(silent=True)
+
+        def json_response(data):
+            return jsonify(data)
+
+        def error_response(message, *, status_code):
+            return jsonify({"status": "error", "message": message}), status_code
+
+    lock = asyncio.Lock()
+    revision = uuid.uuid4().hex
+    schema = _load_schema()
+
+    async def get_settings():
+        async with lock:
+            return json_response({
+                "schema": schema,
+                "config": _copy_visible_config(schema, plugin.config),
+                "providers": _provider_ids(plugin.context),
+                "revision": revision,
+            })
+
+    async def save_settings():
+        nonlocal revision
+        payload = await read_json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict):
+            return error_response("请求格式无效", status_code=400)
+        async with lock:
+            if payload.get("revision") != revision:
+                return error_response("配置已变更，请重新读取后再保存", status_code=409)
+            try:
+                merged = _merge_submitted(schema, payload["config"], dict(plugin.config))
+            except ValueError as exc:
+                return error_response(str(exc), status_code=400)
+            if merged == dict(plugin.config):
+                return json_response({"ok": True, "unchanged": True})
+            try:
+                await _save(plugin.config, merged)
+            except Exception as exc:
+                logger.error(f"面板配置写入失败（{type(exc).__name__}）")
+                return error_response("配置写入失败，请检查 AstrBot 日志", status_code=500)
+            revision = uuid.uuid4().hex
+            try:
+                reloaded = await _reload_plugin(plugin.context)
+            except Exception as exc:
+                logger.warning(f"已保存配置，重载媒体解析中枢失败（{type(exc).__name__}）")
+                reloaded = False
+            return json_response({"ok": True, "reloaded": reloaded})
+
+    prefix = f"/{Config.PLUGIN_NAME}/settings"
+    register_api(prefix, get_settings, ["GET"], "读取媒体解析中枢配置")
+    register_api(f"{prefix}/save", save_settings, ["POST"], "保存媒体解析中枢配置")

@@ -139,6 +139,7 @@ def _selection(config: dict, key: str, default=()) -> set:
 AGGREGATION_MODE_NONE = "不聚合"
 AGGREGATION_MODE_ALL = "全部聚合"
 AGGREGATION_MODE_CONDITIONAL = "按条件聚合"
+PLATFORM_SEND_MODES = {"逐条发送": AGGREGATION_MODE_NONE, "合并转发": AGGREGATION_MODE_ALL}
 AGGREGATION_MODES = {
     AGGREGATION_MODE_NONE,
     AGGREGATION_MODE_ALL,
@@ -261,8 +262,8 @@ class ParserOutputConfig:
     def output_for_metadata(self, metadata: Dict[str, Any]) -> Tuple[bool, bool]:
         """按 metadata 的平台名或解析器名返回有效输出开关。"""
         keys = [
-            str(metadata.get("platform") or "").strip(),
             str(metadata.get("parser_name") or "").strip(),
+            str(metadata.get("platform") or "").strip(),
         ]
         seen = set()
         for key in keys:
@@ -308,17 +309,25 @@ class AggregationConfig:
     video_threshold: int = 2
     node_threshold: int = 5
     forward_text_length: int = MAX_MESSAGE_TEXT_LENGTH
+    platform_modes: Dict[str, str] = field(default_factory=dict)
+
+    def mode_for(self, platform: str) -> str:
+        """没有单独配置的平台继续使用全局模式，包括按条件聚合。"""
+        return PLATFORM_SEND_MODES.get(self.platform_modes.get(platform), self.mode)
 
     def should_aggregate_nodes(
         self,
         image_count: int,
         video_count: int,
         node_count: int,
+        *,
+        mode: Optional[str] = None,
     ) -> bool:
         """根据聚合模式和实际节点数量判断是否发送合并转发消息。"""
-        if self.mode == AGGREGATION_MODE_ALL:
+        mode = self.mode if mode is None else mode
+        if mode == AGGREGATION_MODE_ALL:
             return True
-        if self.mode != AGGREGATION_MODE_CONDITIONAL:
+        if mode != AGGREGATION_MODE_CONDITIONAL:
             return False
 
         thresholds = (
@@ -681,9 +690,12 @@ class ConfigManager:
         text = _selection(parsers_raw, "text_platforms", PARSER_OUTPUT_KEYS)
         media = _selection(parsers_raw, "media_platforms", PARSER_OUTPUT_KEYS)
         video_only = _selection(parsers_raw, "video_without_text")
+        disabled = _selection(parsers_raw, "disabled_platforms")
         modes = {}
         for key in PARSER_OUTPUT_KEYS:
-            if key in text and key in media:
+            if key in disabled:
+                modes[key] = OUTPUT_MODE_DISABLED
+            elif key in text and key in media:
                 modes[key] = OUTPUT_MODE_VIDEO_OR_POST if key in video_only else OUTPUT_MODE_ALL
             elif key in text:
                 modes[key] = OUTPUT_MODE_TEXT_ONLY
@@ -781,6 +793,10 @@ class ConfigManager:
                 ),
             ),
             aggregation=AggregationConfig(
+                platform_modes={
+                    key: value for key, value in self._as_dict(aggregation.get("platform_modes")).items()
+                    if key in PARSER_OUTPUT_KEYS and isinstance(value, str) and value in PLATFORM_SEND_MODES
+                },
                 forward_text_length=min(
                     MAX_MESSAGE_TEXT_LENGTH,
                     max(

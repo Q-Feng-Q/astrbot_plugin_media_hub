@@ -834,6 +834,7 @@ def build_all_nodes(
     enable_rich_media: bool = True,
     audio_send_mode: str = "语音",
     interleave_images: bool = False,
+    translation_nodes: Optional[List[list]] = None,
 ) -> BuildAllNodesResult:
     """构建所有链接的消息节点。
 
@@ -845,6 +846,7 @@ def build_all_nodes(
         enable_rich_media: 是否发送图片、视频和音频。
         audio_send_mode: 音频以语音或原始文件发送。
         interleave_images: 是否按正文块将文字与配图按原文顺序穿插。
+        translation_nodes: 按原始链接索引排列的译文，允许仅有译文的链接。
 
     Returns:
         BuildAllNodesResult 命名元组
@@ -922,12 +924,15 @@ def build_all_nodes(
                     link_temp_files.append(file_path)
                     temp_files.append(file_path)
 
-        if link_nodes:
+        translations = translation_nodes[idx] if translation_nodes and idx < len(translation_nodes) else []
+        if link_nodes or translations:
             all_link_nodes.append(link_nodes)
             link_metadata.append(
                 LinkBuildMeta(
                     metadata_index=idx,
+                    platform=str(metadata.get("parser_name") or metadata.get("platform") or ""),
                     link_nodes=link_nodes,
+                    translations=translations,
                     is_large_media=is_large_media,
                     is_normal=not is_large_media,
                     video_files=link_video_files,

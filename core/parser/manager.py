@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from ..constants import Config
 from ..logger import logger
 
 from ..types import MediaMetadata
@@ -30,6 +31,7 @@ _PARSER_STRING_FIELDS = frozenset(
         "platform",
         "readme_selector",
         "readme_url",
+        "resolved_url",
         "summary_subtype",
         "restriction_label",
         "restriction_type",
@@ -49,7 +51,7 @@ _PARSER_BOOLEAN_FIELDS = frozenset(
 
 _PARSER_NULLABLE_BOOLEAN_FIELDS = frozenset({"can_access_full_video"})
 _PARSER_NULLABLE_INTEGER_FIELDS = frozenset(
-    {"available_length_ms", "timelength_ms"}
+    {"available_length_ms", "timelength_ms", "bilibili_cid"}
 )
 _PARSER_SPECIAL_FIELDS = frozenset(
     {
@@ -87,6 +89,8 @@ class ParserManager:
         """初始化解析器管理器；空列表表示插件处于安全停用状态。"""
         self.parsers = list(parsers or [])
         self.link_router = LinkRouter(self.parsers)
+        # 平台各自的信号量无法限制混合消息或同时到达的多条消息。
+        self._parse_slots = asyncio.Semaphore(Config.PARSER_MAX_CONCURRENT)
 
     @staticmethod
     def _resolve_platform_name(
@@ -322,14 +326,18 @@ class ParserManager:
             "parser_name": parser.name,
         }
 
-    @staticmethod
     async def _parse_one(
+        self,
         parser: BaseVideoParser,
         session: aiohttp.ClientSession,
         url: str,
+        text_only: bool,
     ) -> Optional[MediaMetadata]:
         """在协程边界内调用解析器，使同步抛错也能按链接隔离。"""
-        return await parser.parse(session, url)
+        async with self._parse_slots:
+            if text_only:
+                return await parser.parse_text_only(session, url)
+            return await parser.parse(session, url)
 
     def find_parser(self, url: str) -> Optional[BaseVideoParser]:
         """根据URL查找合适的解析器
@@ -362,6 +370,8 @@ class ParserManager:
         text: str,
         session: aiohttp.ClientSession,
         links_with_parser: Optional[List[Tuple[str, BaseVideoParser]]] = None,
+        *,
+        text_only_platforms: Optional[set[str]] = None,
     ) -> List[MediaMetadata]:
         """解析文本中的所有链接
 
@@ -369,6 +379,7 @@ class ParserManager:
             text: 输入文本
             session: aiohttp会话
             links_with_parser: 预先提取好的链接与解析器列表（可选）
+            text_only_platforms: 无需请求媒体地址的平台。ZIP 归档时留空。
 
         Returns:
             解析结果字典列表（元数据列表）
@@ -378,14 +389,17 @@ class ParserManager:
         if not links_with_parser:
             logger.debug("未提取到任何可解析链接")
             return []
-        unique_links = {link: parser for link, parser in links_with_parser}
+        unique_links = {}
+        for link, parser in links_with_parser:
+            unique_links.setdefault(link, parser)
         logger.debug(f"需要解析 {len(unique_links)} 个链接")
         tasks = [
-            self._parse_one(parser, session, url)
+            self._parse_one(parser, session, url, bool(text_only_platforms and parser.name in text_only_platforms))
             for url, parser in unique_links.items()
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         metadata_list: List[MediaMetadata] = []
+        resolved = set()
         link_items = list(unique_links.items())
         for i, result in enumerate(results):
             url, parser = link_items[i]
@@ -414,7 +428,14 @@ class ParserManager:
                 metadata_list.append(self._error_metadata(url, parser, error))
             else:
                 try:
-                    metadata_list.append(self._normalize_metadata(url, parser, result))
+                    metadata = self._normalize_metadata(url, parser, result)
+                    # 短链和长链可能落到同一作品。保留分 P、路径大小写与功能参数。
+                    if not metadata.get("error"):
+                        key = (parser.name, metadata.get("resolved_url") or metadata["url"])
+                        if key in resolved:
+                            continue
+                        resolved.add(key)
+                    metadata_list.append(metadata)
                 except (TypeError, ValueError) as exc:
                     error = f"解析器返回的元数据不符合契约: {exc}"
                     logger.error(f"解析URL失败: {url}, 错误: {error}")

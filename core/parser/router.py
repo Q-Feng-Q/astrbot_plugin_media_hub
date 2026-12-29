@@ -43,7 +43,13 @@ class LinkRouter:
                 continue
             if links:
                 logger.debug(f"解析器 {parser.name} 提取到 {len(links)} 个链接")
-            for position, link in links:
+            for entry in links:
+                if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                    logger.warning(f"解析器 {parser.name} 返回了无效位置项，已跳过")
+                    continue
+                position, link = entry
+                if type(position) is not int or not 0 <= position <= len(text):
+                    position = -1
                 if not isinstance(link, str) or not link.strip():
                     logger.warning(f"解析器 {parser.name} 返回了无效链接项，已跳过")
                     continue
@@ -68,9 +74,7 @@ class LinkRouter:
                 links_with_parser.append((link, parser))
 
         if links_with_parser:
-            logger.debug(
-                f"链接提取完成，共 {len(links_with_parser)} 个唯一链接: {[link for link, _ in links_with_parser]}"
-            )
+            logger.debug(f"链接提取完成，共 {len(links_with_parser)} 个唯一链接")
         else:
             logger.debug("未提取到任何可解析链接")
 

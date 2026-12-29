@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from ..logger import logger
+from ..metadata_visibility import text_metadata_field_enabled
 
 
 _VIDEO_ID = re.compile(r"(?i)(?:/video/)?(BV[0-9A-Za-z]{10})")
@@ -24,14 +25,19 @@ def _video_target(url: str) -> tuple[str, int] | None:
     if not match:
         return None
     page_match = _PAGE.search(url)
-    page = max(1, min(1000, int(page_match.group(1)))) if page_match else 1
-    return match.group(1).upper(), page
+    if page_match and len(page_match.group(1)) > 6:
+        return None
+    page = max(1, int(page_match.group(1))) if page_match else 1
+    return "BV" + match.group(1)[2:], page
 
 
 def _subtitle_url(value: str) -> str:
     """只允许 B站字幕 CDN，避免访问解析响应中的任意地址。"""
     url = "https:" + value if value.startswith("//") else value
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return ""
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or parsed.username or parsed.password or not host:
         return ""
@@ -53,24 +59,30 @@ class BilibiliVideoSummarizer:
         self.translator = translator
         self._slots = asyncio.Semaphore(2)
 
+    def selected(self, item: dict) -> bool:
+        """关闭摘要、排除 B 站或仅发媒体时，不请求字幕和模型。"""
+        config = self.translator.config
+        return bool(
+            config.video_summary_enabled and "bilibili" not in config.summary_exclusions
+            and (item.get("parser_name") or item.get("platform")) == "bilibili"
+            and not item.get("error") and item.get("_enable_text_metadata", True)
+            and text_metadata_field_enabled(item, "summary")
+            and _video_target(item.get("resolved_url") or item.get("url") or item.get("source_url") or "")
+        )
+
     async def apply(self, items: list, event_context: dict) -> None:
         """为开启文本输出的 B站视频补充字幕总结。"""
-        config = self.translator.config
-        if not config.video_summary_enabled:
-            return
-        if not any(item.get("parser_name", item.get("platform")) == "bilibili"
-                   and item.get("_enable_text_metadata", True) and not item.get("error")
-                   for item in items):
+        selected = [item for item in items if self.selected(item)]
+        if not selected:
             return
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=20),
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
-            results = await asyncio.gather(*(self._summarize(session, item, event_context)
-                                             for item in items
-                                             if item.get("parser_name", item.get("platform")) == "bilibili"
-                                             and item.get("_enable_text_metadata", True)
-                                             and not item.get("error")), return_exceptions=True)
+            results = await asyncio.gather(
+                *(self._summarize(session, item, event_context) for item in selected),
+                return_exceptions=True,
+            )
         for result in results:
             if isinstance(result, asyncio.CancelledError):
                 raise result
@@ -79,20 +91,22 @@ class BilibiliVideoSummarizer:
 
     async def _summarize(self, session: aiohttp.ClientSession, item: dict,
                          event_context: dict) -> None:
-        target = _video_target(str(item.get("url") or item.get("source_url") or ""))
+        target = _video_target(item.get("resolved_url") or item.get("url") or item.get("source_url") or "")
         if not target:
             return
         async with self._slots:
             bvid, page = target
-            detail = await self._json(session, "https://api.bilibili.com/x/web-interface/view",
-                                      {"bvid": bvid})
-            data = detail.get("data")
-            pages = data.get("pages", []) if isinstance(data, dict) else []
-            if not isinstance(pages, list) or page > len(pages):
-                return
-            cid = pages[page - 1].get("cid")
-            if not isinstance(cid, int) or cid <= 0:
-                return
+            cid = item.get("bilibili_cid")
+            data = {}
+            if type(cid) is not int or cid <= 0:
+                detail = await self._json(session, "https://api.bilibili.com/x/web-interface/view", {"bvid": bvid})
+                data = detail.get("data")
+                pages = data.get("pages", []) if isinstance(data, dict) else []
+                if not isinstance(pages, list) or page > len(pages) or not isinstance(pages[page - 1], dict):
+                    return
+                cid = pages[page - 1].get("cid")
+                if type(cid) is not int or cid <= 0:
+                    return
             player = await self._json(session, "https://api.bilibili.com/x/player/v2",
                                       {"bvid": bvid, "cid": cid})
             player_data = player.get("data")
@@ -100,14 +114,23 @@ class BilibiliVideoSummarizer:
             rows = subtitle.get("subtitles", []) if isinstance(subtitle, dict) else []
             if not isinstance(rows, list) or not rows:
                 return
-            rows.sort(key=lambda row: (not str(row.get("lan", "")).lower().startswith("zh"),
-                                       not str(row.get("lan", "")).lower().startswith("en")))
-            subtitle_url = _subtitle_url(str(rows[0].get("subtitle_url") or ""))
-            if not subtitle_url:
-                return
-            transcript_data = await self._json(session, subtitle_url, {})
-            body = transcript_data.get("body")
-            if not isinstance(body, list):
+
+            def priority(row):
+                language = str(row.get("lan", "")).lower().removeprefix("ai-")
+                return 0 if language.startswith("zh") else 1 if language.startswith("en") else 2
+
+            rows = sorted((row for row in rows if isinstance(row, dict)), key=priority)
+            candidates = dict.fromkeys(_subtitle_url(str(row.get("subtitle_url") or "")) for row in rows)
+            body = []
+            for subtitle_url in [url for url in candidates if url][:3]:
+                try:
+                    transcript_data = await self._json(session, subtitle_url, {})
+                except (aiohttp.ClientError, TimeoutError, ValueError):
+                    continue
+                body = transcript_data.get("body")
+                if isinstance(body, list) and body:
+                    break
+            if not isinstance(body, list) or not body:
                 return
             lines = []
             size = 0
@@ -154,8 +177,10 @@ class BilibiliVideoSummarizer:
                                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}) as response:
             if response.status != 200 or (response.content_length or 0) > 2_000_000:
                 return {}
-            raw = await response.content.read(2_000_001)
-            if len(raw) > 2_000_000:
-                return {}
+            raw = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                if len(raw) + len(chunk) > 2_000_000:
+                    return {}
+                raw.extend(chunk)
             data = json.loads(raw)
             return data if isinstance(data, dict) else {}

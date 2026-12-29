@@ -397,6 +397,8 @@ App 播放接口返回 HTTP 200 空正文时，从剧集详情的 `accessible_ep
 
 ### 链接范围与取数流程
 
+同一笔记按首次出现的位置排序，优先使用带非空 `xsec_token` 的分享链接。不同短链区分大小写。展开后按笔记 ID 去重。仅文本模式保留没有可下载媒体的笔记。
+
 支持 `xhslink.com` / `xhslink.cn` 短链与 `xiaohongshu.com` / `rednote.com` 笔记页，覆盖短链跳转至 RedNote 和 RedNote 笔记直链。按主机名识别短链，展开后沿用正式笔记页的路径与笔记身份校验；解析器需兼容移动端与 PC 端两套状态树。
 
 ```text

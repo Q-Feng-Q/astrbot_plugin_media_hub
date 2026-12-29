@@ -11,6 +11,8 @@ class MediaMetadata(TypedDict, total=False):
     # ── 解析阶段（平台解析器产出）──────────────────────
 
     url: str
+    resolved_url: str  # 用于同一作品去重，展示仍保留原分享链接
+    bilibili_cid: Optional[int]  # 解析时已取得的分 P 编号，供字幕复用
     title: str
     author_name: str
     author_avatar_url: str
@@ -118,7 +120,9 @@ class MediaMetadata(TypedDict, total=False):
 class LinkBuildMeta(TypedDict):
     """node_builder 为每条链接构建的辅助元数据，用于发送阶段。"""
     metadata_index: int
+    platform: str
     link_nodes: List[Any]
+    translations: List[Any]
     is_large_media: bool
     is_normal: bool
     video_files: List[str]

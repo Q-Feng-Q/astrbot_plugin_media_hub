@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>媒体解析中枢</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script defer src="./icons.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <button id="shade" type="button" aria-label="关闭菜单" hidden></button>
+  <aside id="sidebar" aria-label="设置导航">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" width="38" height="38" aria-hidden="true">
+        <rect width="40" height="40" rx="12" fill="#6056ec"/>
+        <path d="M8 13.5 20 7l12 6.5v13L20 33 8 26.5z" fill="#fff" opacity=".22"/>
+        <path d="m17 13.5 10 6.5-10 6.5z" fill="white" stroke="white" stroke-width="2" stroke-linejoin="round"/>
+        <path d="M12 15v10" stroke="white" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+      <div><strong>媒体解析中枢</strong><small>AstrBot 插件设置</small></div>
+      <button type="button" id="closeMenu" class="icon-button mobile" aria-label="关闭菜单" data-icon="close"></button>
+    </div>
+    <div class="global-search">
+      <label class="search-box"><span data-icon="search"></span>
+        <input id="search" type="search" placeholder="搜索全部设置" aria-label="搜索全部设置" autocomplete="off">
+        <kbd>/</kbd>
+      </label>
+      <div id="matches" hidden></div>
+    </div>
+    <nav id="nav" aria-label="配置分类"></nav>
+    <button id="reload" class="reload" type="button"><span data-icon="refresh"></span>重新读取配置</button>
+  </aside>
+  <main id="main">
+    <header class="topbar">
+      <button type="button" id="openMenu" class="icon-button mobile" aria-label="打开设置导航" aria-controls="sidebar" aria-expanded="false" data-icon="menu"></button>
+      <h1 id="title">平台解析</h1>
+      <div id="status" role="status">读取中</div>
+      <button id="undo" class="button" type="button" title="撤销未保存的修改" disabled><span data-icon="undo"></span>撤销</button>
+      <button id="save" class="button primary" type="button" title="保存并应用 (Ctrl+S)" disabled><span data-icon="save"></span><span id="saveLabel">保存并应用</span></button>
+    </header>
+    <section class="workspace">
+      <div id="notice" role="alert" hidden></div>
+      <div id="view" aria-busy="true">
+        <div class="loading"><i></i>正在读取配置…</div>
+      </div>
+    </section>
+  </main>
+  <dialog id="confirm">
+    <h2 id="confirmTitle"></h2>
+    <p id="confirmText"></p>
+    <form method="dialog"><button class="button" value="cancel">取消</button><button id="confirmOk" class="button primary" value="ok"></button></form>
+  </dialog>
+</body>
+</html>

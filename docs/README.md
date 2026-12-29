@@ -6,14 +6,13 @@
 |------|------|
 | [使用说明](../README.md) | 快速开始、支持平台、常用设置和用户需要关注的限制 |
 | [更新日志](../CHANGELOG.md) | 按版本记录变化；历史版本内容不作为当前能力清单 |
-| [协作规范](../AGENTS.md) | 代码风格、模块边界、平台顺序与测试约定 |
 | [架构说明](ARCHITECTURE.md) | 当前模块职责、数据契约、消息与缓存生命周期 |
 | [平台解析备忘](PARSER_METHOD_MEMO.md) | 各平台链接范围、请求路径、媒体与评论边界 |
 | [字体资源说明](../resource/font/README.md) | 字体来源、下载校验、自定义字体与许可证 |
 
 配置项名称、选项和界面默认值以根目录 [_conf_schema.json](../_conf_schema.json) 为准；类型转换、运行条件和实际默认行为同时核对 [core/config_manager.py](../core/config_manager.py)。运行依赖见 [requirements.txt](../requirements.txt)，AstrBot 版本范围见 [metadata.yaml](../metadata.yaml)。
 
-配置面板使用 `object` 分组与 `condition` 同层条件显示；平台输出模式与热评各用一个开关展开平台列表。`show_*` 展开开关只控制显示，不参与运行决策；收起时保留已保存的配置。维护排版时保留业务配置路径、类型、选项与默认值，避免引入配置迁移。字体与间距使用 `slider`，长图分页独立展示，因为它也作用于 README 截图。
+面板入口在 [pages/settings](../pages/settings)，配置接口在 [core/webui.py](../core/webui.py)。平台列表与输出选项由配置定义提供，`condition` 支持对象和字段两级条件。收起或暂时隐藏选项不会清空原配置。
 
 配置排版参考[随机抽图插件](https://github.com/drdon1234/astrbot_plugin_random_pic/blob/master/_conf_schema.json)，字段支持以 [AstrBot 插件配置文档](https://github.com/AstrBotDevs/AstrBot/blob/master/docs/zh/dev/star/guides/plugin-config.md)及[插件配置页渲染组件](https://github.com/AstrBotDevs/AstrBot/blob/master/dashboard/src/components/shared/AstrBotConfig.vue)为准；不要直接套用仅核心配置页使用的显示属性。
 

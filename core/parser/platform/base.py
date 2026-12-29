@@ -61,6 +61,12 @@ class BaseVideoParser(ABC):
             raise ValueError("提取链接结果必须为列表")
         return [(text.find(link.strip()) if isinstance(link, str) else -1, link) for link in links]
 
+    async def parse_text_only(
+        self, session: aiohttp.ClientSession, url: str
+    ) -> Optional[MediaMetadata]:
+        """需要额外请求媒体地址的平台可重写此方法，其他平台复用一次解析。"""
+        return await self.parse(session, url)
+
     @abstractmethod
     async def parse(
         self,

@@ -313,34 +313,48 @@ def is_live_url(url: str) -> bool:
         return False
 
 
-def extract_url_from_card_data(msg_data) -> Optional[str]:
-    """从单个消息段的 data 字段中提取 QQ 结构化卡片 URL。"""
-    try:
-        curl_link = None
-        if isinstance(msg_data, dict) and not msg_data.get('data'):
-            meta = msg_data.get("meta") or {}
-            detail_1 = meta.get("detail_1") or {}
-            curl_link = detail_1.get("qqdocurl")
-            if not curl_link:
-                news = meta.get("news") or {}
-                curl_link = news.get("jumpUrl")
+def extract_urls_from_card_data(msg_data: Any) -> list[str]:
+    """按卡片顺序读取跳转网址，不把封面、头像或其他资源当作作品链接。"""
+    def as_object(value: Any) -> dict:
+        if isinstance(value, str) and len(value) <= 512_000:
+            try:
+                value = json.loads(value)
+            except (ValueError, RecursionError):
+                return {}
+        return value if isinstance(value, dict) else {}
 
-        if not curl_link:
-            json_str = (
-                msg_data.get('data', '')
-                if isinstance(msg_data, dict) else msg_data
-            )
-            if json_str and isinstance(json_str, str):
-                message_data = json.loads(json_str)
-                meta = message_data.get("meta") or {}
-                detail_1 = meta.get("detail_1") or {}
-                curl_link = detail_1.get("qqdocurl")
-                if not curl_link:
-                    news = meta.get("news") or {}
-                    curl_link = news.get("jumpUrl")
-        return curl_link
-    except (AttributeError, KeyError, json.JSONDecodeError, TypeError):
-        return None
+    urls = []
+    # OneBot 的 data 可能是 JSON 字符串，也可能已由适配器解码。
+    for _ in range(3):
+        card = as_object(msg_data)
+        if not card:
+            break
+        meta = as_object(card.get("meta"))
+        for key in ("detail_1", "news", "music", "video"):
+            detail = as_object(meta.get(key))
+            for field in ("qqdocurl", "jumpUrl", "jump_url", "url"):
+                value = detail.get(field)
+                if not isinstance(value, str):
+                    continue
+                url = value.strip().replace("&amp;", "&")
+                if not url or len(url) > 8192 or any(ch.isspace() for ch in url):
+                    continue
+                try:
+                    parts = urlsplit(url)
+                    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+                        continue
+                except ValueError:
+                    continue
+                if url not in urls:
+                    urls.append(url)
+                break
+        msg_data = card.get("data")
+    return urls
+
+
+def extract_url_from_card_data(msg_data: Any) -> Optional[str]:
+    """兼容仅需第一个分享地址的调用方。"""
+    return next(iter(extract_urls_from_card_data(msg_data)), None)
 
 
 def build_request_headers(

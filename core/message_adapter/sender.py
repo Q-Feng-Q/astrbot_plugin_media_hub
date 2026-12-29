@@ -2,8 +2,9 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from itertools import groupby
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import File, Nodes, Plain, Image, Node, Record, Reply
@@ -13,8 +14,12 @@ from ..logger import logger
 from ..constants import Config
 from ..message_text import MAX_MESSAGE_TEXT_LENGTH, split_message_text
 from ..storage.original_images import OriginalImages
-from .node_builder import is_pure_image_gallery
+from ..types import LinkBuildMeta
+from .node_builder import is_pure_image_gallery, summarize_node_counts
 from .shared_images import SharedImageDelivery
+
+if TYPE_CHECKING:
+    from ..config_manager import AggregationConfig
 
 
 # NapCat 的 OneBot WebSocket 客户端和服务端接收上限为 50 MiB，预留 JSON 封装空间。
@@ -164,13 +169,6 @@ class MessageSender:
         return Image.fromFileSystem(text)
 
     @staticmethod
-    def _metadata_for_link(link_metadata: Optional[List[dict]], link_idx: int) -> dict:
-        if not link_metadata or link_idx >= len(link_metadata):
-            return {}
-        meta = link_metadata[link_idx]
-        return meta if isinstance(meta, dict) else {}
-
-    @staticmethod
     async def _onebot_image(image: Image) -> tuple[Image, int]:
         """按实际图片字节计算 Base64 长度，直链只读取一次。"""
         source = getattr(image, "url", None) or image.file
@@ -184,7 +182,7 @@ class MessageSender:
         return image, 4 * ((size + 2) // 3)
 
     async def _delivery_batches(
-        self, event: AstrMessageEvent, content: list
+        self, event: AstrMessageEvent, content: list, *, prepared_tokens: Optional[dict[int, str]] = None,
     ) -> AsyncIterator[tuple[list, list[str]]]:
         """在实际 OneBot 请求边界分批，保留每个转发节点的作者和图文顺序。"""
         forward = bool(content) and isinstance(content[0], Nodes)
@@ -218,6 +216,8 @@ class MessageSender:
                 size += 256
                 if batch and used + size > _ONEBOT_IMAGE_BATCH_BYTES:
                     yield ([Nodes(batch)] if forward else batch), tokens
+                    if prepared_tokens is not None:
+                        prepared_tokens.clear()
                     batch, tokens, used, current_node = [], [], 0, None
                 if forward:
                     if current_node is None:
@@ -229,8 +229,53 @@ class MessageSender:
                 used += size
                 if token and token not in tokens:
                     tokens.append(token)
+                if token and prepared_tokens is not None:
+                    # 转成 Base64 后 file 已变化。只保留当前批的节点标识，避免长时间占用图片内存。
+                    prepared_tokens[id(segment)] = token
         if batch:
             yield ([Nodes(batch)] if forward else batch), tokens
+
+    @staticmethod
+    def _forward_rejected(error: Exception) -> bool:
+        """只有明确拒绝才重发。网络超时或回执丢失时，转发可能已经送达。"""
+        if isinstance(error, (TimeoutError, ConnectionError)):
+            return False
+        response = getattr(error, "result", None)
+        reason = str(response or error).lower()
+        if any(word in reason for word in ("timeout", "timed out", "超时", "未取得消息编号")):
+            return False
+        if isinstance(response, dict):
+            if response.get("status") == "async" or response.get("retcode") in (1, "1"):
+                return False
+            return response.get("status") == "failed" or response.get("retcode") not in (None, 0, "0")
+        return isinstance(error, NotImplementedError) or type(error).__name__ == "ActionFailed"
+
+    async def _send_rejected_packet(
+        self, event: AstrMessageEvent, forward: Nodes, prepared_tokens: Optional[dict[int, str]] = None,
+    ) -> Optional[Exception]:
+        """只补发被明确拒绝的那一批，保留图集分组，不重复之前成功的批次。"""
+        logger.warning("协议端拒绝合并转发，本批改为逐条发送")
+        errors = []
+        for node in forward.nodes:
+            tokens = [prepared_tokens[id(part)] for part in node.content if prepared_tokens and id(part) in prepared_tokens]
+            if tokens:
+                # 这里的图片已完成分批和编码，无需重新读取。按逐条回执登记原图。
+                try:
+                    await self._send_indexed(event, node.content, list(dict.fromkeys(tokens)))
+                except Exception as exc:
+                    errors.append(exc)
+                continue
+            error = await self._try_send_content(event, node.content)
+            if error is not None:
+                errors.append(error)
+        if errors and len(errors) == len(forward.nodes):
+            return errors[0]
+        if errors:
+            await self._finish_best_effort_delivery(
+                event, label="逐条补发", expected=len(forward.nodes),
+                succeeded=len(forward.nodes) - len(errors), errors=errors,
+            )
+        return None
 
     async def _try_send_content(
         self,
@@ -253,6 +298,8 @@ class MessageSender:
             if isinstance(receipt, asyncio.CancelledError):
                 raise receipt
             if isinstance(receipt, Exception):
+                if isinstance(content[0], Nodes) and self._forward_rejected(receipt):
+                    return await self._send_rejected_packet(event, content[0])
                 return receipt
             if receipt is not None:
                 tokens = self._tokens_in(content) if self.page_tokens else []
@@ -262,13 +309,16 @@ class MessageSender:
 
         errors = []
         succeeded = 0
-        async for packet, tokens in self._delivery_batches(event, content):
+        prepared_tokens = {} if self.page_tokens and isinstance(content[0], Nodes) else None
+        async for packet, tokens in self._delivery_batches(event, content, prepared_tokens=prepared_tokens):
             if quote_message_id:
                 packet = [Reply(id=quote_message_id), *packet]
                 quote_message_id = ""
             result, = await asyncio.gather(send(packet, tokens), return_exceptions=True)
             if isinstance(result, asyncio.CancelledError):
                 raise result
+            if isinstance(result, Exception) and isinstance(packet[0], Nodes) and self._forward_rejected(result):
+                result = await self._send_rejected_packet(event, packet[0], prepared_tokens)
             if isinstance(result, Exception):
                 errors.append(result)
             else:
@@ -311,7 +361,7 @@ class MessageSender:
         Returns:
             包含发送者名称和ID的元组 (sender_name, sender_id)
         """
-        sender_name = "视频解析bot"
+        sender_name = "媒体解析中枢"
         platform = event.get_platform_name()
         sender_id = event.get_self_id()
         if platform not in ("wechatpadpro", "webchat", "gewechat"):
@@ -340,336 +390,82 @@ class MessageSender:
         if batch:
             await event.send(event.plain_result(batch))
 
-    async def send_aggregated_results(
+    async def send_results(
         self,
         event: AstrMessageEvent,
-        link_metadata: list,
-        sender_name: str,
-        sender_id: Any,
-        large_video_threshold_mb: float = 0.0,
-        text_metadata_images: Optional[List[str]] = None,
-        image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL,
-        forward_text_length: int = MAX_MESSAGE_TEXT_LENGTH,
-    ) -> None:
-        """使用 Nodes 合并转发发送结果。
-
-        Args:
-            event: 消息事件对象
-            link_metadata: 链接元数据列表
-            sender_name: 发送者名称
-            sender_id: 发送者ID
-            large_video_threshold_mb: 大视频阈值(MB)
-            text_metadata_images: 已渲染的文本元数据图片路径或 Token URL，按页排列
-            image_send_mode: 相邻图片合为一条消息或逐张发送。
-            forward_text_length: 合并转发文本节点的分段长度。
-        """
-        normal_metadata = [
-            meta for meta in link_metadata if meta.get("is_normal", True)
-        ]
-        large_media_metadata = [
-            meta for meta in link_metadata if meta.get("is_large_media", False)
-        ]
-        audio_nodes = [
-            node for meta in normal_metadata for node in meta["link_nodes"]
-            if isinstance(node, (Record, File))
-        ]
-        normal_link_nodes = [
-            (
-                [node for node in meta["link_nodes"] if not isinstance(node, (Record, File))],
-                meta,
-            )
-            for meta in normal_metadata
-        ]
-        normal_link_nodes = [
-            (nodes, meta) for nodes, meta in normal_link_nodes if nodes
-        ]
-        large_media_link_nodes = [
-            meta["link_nodes"] for meta in large_media_metadata if meta.get("link_nodes")
-        ]
-        separator = "-------------------------------------"
-        expected = 0
-        succeeded = 0
-        errors: list[Exception] = []
-        rendered_images = []
-        for reference in text_metadata_images or []:
-            try:
-                rendered_images.append(self._image_from_reference(reference))
-            except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                expected += 1
-                errors.append(exc)
-                logger.warning(f"构建文本元数据图片节点失败: {exc}")
-
-        if normal_link_nodes or rendered_images:
-            flat_nodes = []
-            for content in self._message_contents(
-                rendered_images, True, image_send_mode
-            ):
-                flat_nodes.extend(self._build_forward_nodes(
-                    content, sender_name, sender_id, forward_text_length
-                ))
-            for link_idx, (link_nodes, meta) in enumerate(normal_link_nodes):
-                for content in self._message_contents(
-                    link_nodes, bool(meta.get("preserve_order")), image_send_mode, meta.get("separate_gallery_ids")
-                ):
-                    flat_nodes.extend(self._build_forward_nodes(
-                        content, sender_name, sender_id, forward_text_length
-                    ))
-                if link_idx < len(normal_link_nodes) - 1:
-                    flat_nodes.extend(self._build_forward_nodes(
-                        [Plain(separator)], sender_name, sender_id, forward_text_length
-                    ))
-            if flat_nodes:
-                expected += 1
-                result = await self._try_send_content(event, [Nodes(flat_nodes)])
-                if result is not None:
-                    errors.append(result)
-                    logger.warning(f"发送聚合消息失败: {result}")
-                else:
-                    succeeded += 1
-
-        # 语音与音频文件始终独立发送，不依赖客户端对转发内音频的支持。
-        for node in audio_nodes:
-            expected += 1
-            result = await self._try_send_content(event, [node])
-            if result is not None:
-                errors.append(result)
-                logger.warning(f"发送音频失败: {result}")
-            else:
-                succeeded += 1
-
-        if large_media_link_nodes:
-            (
-                large_expected,
-                large_succeeded,
-                large_errors,
-            ) = await self.send_large_media_results(
-                event,
-                large_media_link_nodes,
-                large_video_threshold_mb,
-                image_send_mode=image_send_mode,
-                gallery_ids=set().union(*(meta.get("separate_gallery_ids", set()) for meta in large_media_metadata)),
-            )
-            expected += large_expected
-            succeeded += large_succeeded
-            errors.extend(large_errors)
-
-        await self._finish_best_effort_delivery(
-            event,
-            label="解析结果",
-            expected=expected,
-            succeeded=succeeded,
-            errors=errors,
-        )
-
-    async def send_large_media_results(
-        self,
-        event: AstrMessageEvent,
-        link_nodes_list: list,
-        large_video_threshold_mb: float = 0.0,
+        links: list[LinkBuildMeta],
         *,
+        aggregation: "AggregationConfig",
         image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL,
-        gallery_ids: Optional[set[int]] = None,
-    ) -> tuple[int, int, list[Exception]]:
-        """发送大媒体结果（单独发送）
-
-        Args:
-            event: 消息事件对象
-            link_nodes_list: 链接节点列表
-            large_video_threshold_mb: 大视频阈值(MB)
-            image_send_mode: 相邻图片合为一条消息或逐张发送。
-
-        Returns:
-            预期发送数量、成功数量和发送错误列表。
-        """
-        separator = "-------------------------------------"
-        threshold_mb = (
-            int(large_video_threshold_mb) if large_video_threshold_mb > 0 else 50
-        )
-        notice_text = f"⚠️ 链接中包含超过{threshold_mb}MB的视频时将单独发送所有媒体"
-        result = await self._try_send_content(event, [Plain(notice_text)])
-        if result is not None:
-            logger.warning(f"发送大媒体提示失败: {result}")
-        expected = 0
-        succeeded = 0
-        errors: list[Exception] = []
-        for link_idx, link_nodes in enumerate(link_nodes_list):
-            for content in self._message_contents(link_nodes, True, image_send_mode, gallery_ids):
-                expected += 1
-                result = await self._try_send_content(event, content)
-                if result is not None:
-                    errors.append(result)
-                    logger.warning(f"发送大媒体节点失败: {result}")
-                else:
-                    succeeded += 1
-            if link_idx < len(link_nodes_list) - 1:
-                result = await self._try_send_content(event, [Plain(separator)])
-                if result is not None:
-                    logger.warning(f"发送分隔符失败: {result}")
-        return expected, succeeded, errors
-
-    async def send_individual_results(
-        self,
-        event: AstrMessageEvent,
-        all_link_nodes: list,
-        link_metadata: Optional[List[dict]] = None,
-        *,
-        quote_user_message: bool = False,
         quote_message_id: str = "",
-        text_metadata_images: Optional[List[str]] = None,
-        image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL,
     ) -> None:
-        """发送非聚合结果（逐项独立发送）。
-
-        Args:
-            event: 消息事件对象
-            all_link_nodes: 所有链接节点列表
-            link_metadata: 每条链接的构建辅助信息
-            quote_user_message: 文本元数据是否引用对应的用户消息
-            quote_message_id: 被引用的用户消息 ID
-            text_metadata_images: 已渲染的文本元数据图片路径或 Token URL，按页排列
-            image_send_mode: 相邻图片合为一条消息或逐张发送。
-        """
-        separator = "-------------------------------------"
-        quote_message_id = str(quote_message_id or "").strip()
-        expected = 0
-        succeeded = 0
+        """按相邻链接的有效策略分组，保持消息顺序，译文紧跟对应的原文。"""
+        onebot = event.get_platform_name() == "aiocqhttp"
         errors: list[Exception] = []
-        rendered_images = []
-        for reference in text_metadata_images or []:
-            try:
-                rendered_images.append(self._image_from_reference(reference))
-            except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                expected += 1
-                errors.append(exc)
-                logger.warning(f"构建文本元数据图片节点失败: {exc}")
-        for group_index, content in enumerate(self._message_contents(
-            rendered_images, True, image_send_mode
-        )):
-            expected += 1
-            result = await self._try_send_content(
-                event,
-                content,
-                quote_message_id=(
-                    quote_message_id
-                    if quote_user_message and group_index == 0
-                    else ""
-                ),
-            )
-            if result is not None:
-                errors.append(result)
-                logger.warning(f"发送文本元数据图片失败: {result}")
-            else:
-                succeeded += 1
+        succeeded = 0
 
-        non_empty_indexes = [
-            index for index, link_nodes in enumerate(all_link_nodes) if link_nodes
-        ]
-        for link_idx, link_nodes in enumerate(all_link_nodes):
-            if not link_nodes:
-                continue
-            meta = self._metadata_for_link(link_metadata, link_idx)
-            metadata_text_node = meta.get("metadata_text_node")
-            for content in self._message_contents(
-                link_nodes, bool(meta.get("preserve_order")), image_send_mode, meta.get("separate_gallery_ids")
-            ):
-                expected += 1
-                result = await self._try_send_content(
-                    event,
-                    content,
-                    quote_message_id=(
-                        quote_message_id
-                        if quote_user_message
-                        and any(node is metadata_text_node for node in content)
-                        else ""
-                    ),
+        def policy(link: LinkBuildMeta) -> Optional[str]:
+            if not onebot or link["is_large_media"]:
+                return None
+            return aggregation.mode_for(link["platform"])
+
+        async def deliver(content: list, quote: str = "") -> None:
+            nonlocal succeeded
+            error = await self._try_send_content(event, content, quote_message_id=quote)
+            if error is None:
+                succeeded += 1
+            else:
+                errors.append(error)
+                logger.warning(f"解析结果发送失败：{type(error).__name__}")
+
+        for mode, run in groupby(links, key=policy):
+            group = list(run)
+            counts = summarize_node_counts(
+                [nodes for link in group for nodes in (link["link_nodes"], link["translations"])]
+            )
+            merge = mode is not None and aggregation.should_aggregate_nodes(mode=mode, **counts)
+            logger.debug(f"发送 {len(group)} 条解析结果，合并={merge}，节点={counts}")
+            forward_nodes = []
+            standalone = []
+            if merge:
+                name, sender_id = self.get_sender_info(event)
+            for link in group:
+                contents = self._message_contents(
+                    link["link_nodes"], link["preserve_order"], image_send_mode, link["separate_gallery_ids"],
                 )
-                if result is not None:
-                    errors.append(result)
-                    logger.warning(f"发送节点失败: {result}")
-                else:
-                    succeeded += 1
-            if link_idx in non_empty_indexes[:-1]:
-                result = await self._try_send_content(event, [Plain(separator)])
-                if result is not None:
-                    logger.warning(f"发送分隔符失败: {result}")
+                contents.extend(self._message_contents(link["translations"], True, image_send_mode))
+                for content in contents:
+                    if not merge:
+                        quote = quote_message_id if any(node is link["metadata_text_node"] for node in content) else ""
+                        await deliver(content, quote)
+                    elif isinstance(content[0], (Record, File)):
+                        # 音频、文件在 OneBot 合并转发内不可靠。
+                        standalone.append(content)
+                    else:
+                        forward_nodes.extend(self._build_forward_nodes(
+                            content, name, sender_id, aggregation.forward_text_length,
+                        ))
+            if forward_nodes:
+                await deliver([Nodes(forward_nodes)])
+            for content in standalone:
+                await deliver(content)
+
         await self._finish_best_effort_delivery(
-            event,
-            label="解析结果",
-            expected=expected,
-            succeeded=succeeded,
-            errors=errors,
+            event, label="解析结果", expected=succeeded + len(errors), succeeded=succeeded, errors=errors,
         )
 
-    async def send_translation_results(
-        self,
-        event: AstrMessageEvent,
-        translation_link_nodes: List[list],
-        *,
-        should_aggregate_nodes: bool,
-        sender_name: str,
-        sender_id: Any,
-        forward_text_length: int = MAX_MESSAGE_TEXT_LENGTH,
-        image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL,
+    async def send_original_images(
+        self, event: AstrMessageEvent, images: list[Image], image_send_mode: str,
     ) -> None:
-        """发送独立翻译节点。
-
-        Args:
-            event: 消息事件对象。
-            translation_link_nodes: 各条链接的翻译节点列表。
-            should_aggregate_nodes: 是否使用合并转发。
-            sender_name: 合并转发节点的发送者名称。
-            sender_id: 合并转发节点的发送者 ID。
-            forward_text_length: 合并转发文本节点的分段长度。
-            image_send_mode: 翻译分页图片的发送方式。
-        """
-        non_empty = [
-            (idx, nodes) for idx, nodes in enumerate(translation_link_nodes) if nodes
-        ]
-        if not non_empty:
-            return
-
-        if should_aggregate_nodes:
-            flat_nodes = []
-            for _, nodes in non_empty:
-                for content in self._message_contents(nodes, True, image_send_mode):
-                    flat_nodes.extend(self._build_forward_nodes(
-                        content, sender_name, sender_id, forward_text_length
-                    ))
-            if flat_nodes:
-                result = await self._try_send_content(event, [Nodes(flat_nodes)])
-                if result is not None:
-                    await self._finish_best_effort_delivery(
-                        event,
-                        label="翻译结果",
-                        expected=1,
-                        succeeded=0,
-                        errors=[result],
-                    )
-            return
-
-        separator = "-------------------------------------"
-        expected = 0
-        succeeded = 0
-        errors: list[Exception] = []
-        for item_idx, (_, nodes) in enumerate(non_empty):
-            for content in self._message_contents(nodes, True, image_send_mode):
-                expected += 1
-                result = await self._try_send_content(event, content)
-                if result is not None:
-                    errors.append(result)
-                    logger.warning(f"发送翻译节点失败: {result}")
-                else:
-                    succeeded += 1
-            if item_idx < len(non_empty) - 1:
-                result = await self._try_send_content(event, [Plain(separator)])
-                if result is not None:
-                    logger.warning(f"发送翻译分隔符失败: {result}")
+        """取回原图时只使用图片分组设置，不套用平台解析策略。"""
+        contents = self._message_contents(images, False, image_send_mode)
+        errors = []
+        for content in contents:
+            error = await self._try_send_content(event, content)
+            if error is not None:
+                errors.append(error)
         await self._finish_best_effort_delivery(
-            event,
-            label="翻译结果",
-            expected=expected,
-            succeeded=succeeded,
-            errors=errors,
+            event, label="原图", expected=len(contents), succeeded=len(contents) - len(errors), errors=errors,
         )
 
     async def send_zip_result(

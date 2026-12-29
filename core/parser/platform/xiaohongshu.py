@@ -39,6 +39,14 @@ XHS_SHORT_LINK_DOMAINS = ("xhslink.com", "xhslink.cn")
 XHS_DOMAINS = XHS_NOTE_DOMAINS + XHS_SHORT_LINK_DOMAINS
 XHS_NOTE_DOMAIN_PATTERN = "|".join(re.escape(domain) for domain in XHS_NOTE_DOMAINS)
 
+_XHS_LINK = re.compile(
+    rf"https?://(?:(?:www\.)?(?:{XHS_NOTE_DOMAIN_PATTERN})/(?:explore|discovery/item)/"
+    r"(?P<note>[A-Za-z0-9_-]+)(?:/?[?#][^\s<>\"'()，。！？、；：）】」』]*)?"
+    r"|xhslink\.(?:com|cn)/[^\s<>\"'()，。！？、；：）】」』]+)",
+    re.IGNORECASE,
+)
+
+
 class XiaohongshuParser(BaseVideoParser):
     "XiaohongshuParser 类。"
 
@@ -87,45 +95,26 @@ class XiaohongshuParser(BaseVideoParser):
         host = parsed.hostname or ""
         return any(cls._host_matches(host, domain) for domain in XHS_DOMAINS)
 
-    def extract_links(self, text: str) -> List[str]:
-        """从文本中提取小红书链接
-
-        Args:
-            text: 输入文本
-
-        Returns:
-            小红书链接列表
-        """
-        result_links_set = set()
-        seen_urls = set()
-
-        short_pattern = r'https?://xhslink\.(?:com|cn)/[^\s<>"\'()]+'
-        short_links = re.findall(short_pattern, text, re.IGNORECASE)
-        for link in short_links:
-            normalized = link.lower()
-            if normalized not in seen_urls:
-                seen_urls.add(normalized)
-                result_links_set.add(link)
-
-        long_pattern = (
-            rf"https?://(?:www\.)?(?:{XHS_NOTE_DOMAIN_PATTERN})/"
-            r'(?:explore|discovery/item)/[^\s<>"\'()]+'
-        )
-        long_links = re.findall(long_pattern, text, re.IGNORECASE)
-        for link in long_links:
-            normalized = link.lower()
-            if normalized not in seen_urls:
-                seen_urls.add(normalized)
-                result_links_set.add(link)
-
-        result = list(result_links_set)
-        if result:
-            logger.debug(
-                f"[{self.name}] extract_links: 提取到 {len(result)} 个链接: {result[:3]}{'...' if len(result) > 3 else ''}"
+    def extract_links_with_positions(self, text: str) -> List[Tuple[int, str]]:
+        """相同笔记保留首次位置，优先用携带凭据的长链。短链区分大小写。"""
+        selected: dict[tuple[str, str], tuple[int, str, bool]] = {}
+        for match in _XHS_LINK.finditer(text or ""):
+            link = match.group().rstrip(".,!;:，。！？、；：")
+            note = match.group("note")
+            key = ("note", note) if note else ("short", link)
+            has_token = any(
+                name.lower() == "xsec_token" and value.strip()
+                for name, value in parse_qsl(urlparse(link).query)
             )
-        else:
-            logger.debug(f"[{self.name}] extract_links: 未提取到链接")
-        return result
+            previous = selected.get(key)
+            if previous is None:
+                selected[key] = (match.start(), link, has_token)
+            elif has_token and not previous[2]:
+                selected[key] = (previous[0], link, True)
+        return [(pos, url) for pos, url, _ in selected.values()]
+
+    def extract_links(self, text: str) -> List[str]:
+        return [url for _, url in self.extract_links_with_positions(text)]
 
     def _is_pc_url(self, url: str) -> bool:
         """检测是否为PC端链接
@@ -635,8 +624,11 @@ class XiaohongshuParser(BaseVideoParser):
         normalized.sort(key=lambda x: x.get("likes", 0), reverse=True)
         return normalized[: self.hot_comment_count]
 
+    async def parse_text_only(self, session, url):
+        return await self.parse(session, url, text_only=True)
+
     async def parse(
-        self, session: aiohttp.ClientSession, url: str
+        self, session: aiohttp.ClientSession, url: str, *, text_only: bool = False,
     ) -> Optional[MediaMetadata]:
         """解析单个小红书链接
 
@@ -692,14 +684,11 @@ class XiaohongshuParser(BaseVideoParser):
                         initial_state,
                         final_page_url,
                     )
-                    if candidate_note.get("type") == "video" and not candidate_note.get(
-                        "video_url"
-                    ):
-                        raise RuntimeError("页面中缺少兼容的H.264视频地址")
-                    if candidate_note.get("type") != "video" and not candidate_note.get(
-                        "image_urls"
-                    ):
-                        raise RuntimeError("页面中缺少图片地址")
+                    if not text_only:
+                        if candidate_note.get("type") == "video" and not candidate_note.get("video_url"):
+                            raise RuntimeError("页面中缺少兼容的H.264视频地址")
+                        if candidate_note.get("type") != "video" and not candidate_note.get("image_urls"):
+                            raise RuntimeError("页面中缺少图片地址")
                     candidate_comments = self._collect_hot_comments_from_state(initial_state, final_page_url)
                     note_data = candidate_note
                     hot_comments = candidate_comments
@@ -738,6 +727,14 @@ class XiaohongshuParser(BaseVideoParser):
             elif author_id:
                 author = f"(主页id:{author_id})"
 
+            resolved_url = f"https://www.xiaohongshu.com/explore/{self._extract_note_id(full_url)}"
+            if text_only:
+                return {
+                    "url": full_url, "resolved_url": resolved_url,
+                    "title": title, "author": author, "desc": desc, "timestamp": publish_time,
+                    "author_avatar_url": note_data.get("author_avatar_url", ""),
+                    "hot_comments": hot_comments or [], "video_urls": [], "image_urls": [],
+                }
             referer = full_url
             user_agent = PC_UA if self._is_pc_url(full_url) else ANDROID_UA
             image_headers = build_request_headers(
@@ -754,6 +751,7 @@ class XiaohongshuParser(BaseVideoParser):
 
                 result_dict = {
                     "url": full_url,
+                    "resolved_url": resolved_url,
                     "title": title,
                     "author": author,
                     "author_avatar_url": note_data.get("author_avatar_url", ""),
@@ -777,6 +775,7 @@ class XiaohongshuParser(BaseVideoParser):
 
                 result_dict = {
                     "url": full_url,
+                    "resolved_url": resolved_url,
                     "title": title,
                     "author": author,
                     "author_avatar_url": note_data.get("author_avatar_url", ""),

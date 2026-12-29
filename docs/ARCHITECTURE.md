@@ -52,6 +52,7 @@ astrbot_plugin_media_hub/
 ├── metadata.yaml                    # 插件清单与 AstrBot 版本范围
 ├── requirements.txt                 # Python 运行依赖
 ├── run_local.py                     # 本地调试入口，递归发现平台解析器
+├── pages/settings/                  # 媒体解析中枢面板，包含平台开关、发送策略和分组表单
 ├── docs/
 │   ├── README.md                    # 文档索引
 │   ├── ARCHITECTURE.md              # 当前架构文档
@@ -59,6 +60,7 @@ astrbot_plugin_media_hub/
 ├── resource/font/                   # 字体许可证与字体资源说明
 └── core/
     ├── config_manager.py            # 配置解析、默认值、解析器工厂
+    ├── webui.py                     # 读取配置、校验并保存修改、重载当前插件
     ├── constants.py                 # 常量与默认路径/超时/并发值
     ├── logger.py                    # 统一 logger
     ├── types.py                     # MediaMetadata / LinkBuildMeta / BuildAllNodesResult
@@ -164,14 +166,14 @@ astrbot_plugin_media_hub/
 
 #### 输出开关
 
-平台的文本与富媒体选择共同决定解析器是否启用及其输出模式。
+平台暂停名单优先于文本和富媒体选择。仅文本模式下，B 站普通投稿和番剧跳过播放地址探测，小红书可保留缺少媒体地址的正文。「视频直发，帖子图文」只对同时选择文本和富媒体的平台生效。
 
 - `关闭`：不创建该平台解析器，不提取/解析该平台链接。
 - `全部发送`：发送文本元数据节点和图片/视频/音频节点。
 - `仅文本`：解析并发送文本元数据，不进入下载处理、文件 Token 注册和富媒体节点构建。
 - `仅富媒体`：解析并发送图片/视频/音频，不构建文本节点；热评条数会对该平台归零。
 - 所有平台均为 `关闭` 时：普通消息不进入解析，但管理员清缓存命令仍在停用检查之前处理。
-- 普通解析的开场语按链接发送：每条通过触发、平台输出和频率限制的链接，在调用解析器前发送一次，不依赖最终结果是富媒体还是文本。ZIP 归档不构建聊天节点，但会在归档流程中按 `message.opening.enable` 发送一次 `message.opening.archive_content`。
+- 多链接消息通过触发、平台和频率检查后，在解析前发送一次开场语。ZIP 归档单独使用 `message.opening.archive_content`。
 
 `message.hot_comments.count` 默认 `3`，控制各支持平台的热评条数；已接入的 29 个平台默认可用，使用 `message.hot_comments.excluded` 排除指定平台。解析器工厂统一结合平台输出模式与热评开关计算有效数量，关闭平台热评或选择 `仅富媒体` 时传入 `0`，不发起热评请求。
 
@@ -191,7 +193,9 @@ V2EX 的 `likes` 表示感谢数。匿名回复接口按楼层返回，分页参
 
 #### 消息聚合与 ZIP 归档
 
-`message.packing.mode` 在内部映射为 `AggregationConfig`，控制最终发送策略：
+`message.packing.mode` 控制全局策略。`message.packing.platform_modes.<平台名>` 可选「跟随全局」「逐条发送」「合并转发」。`AggregationConfig.mode_for()` 将选项映射到下面的内部模式。OneBot v11 对连续使用相同模式的链接分组，其他适配器逐条发送。
+
+转发被明确拒绝后，逐条发送对应批次内的消息。已经成功的批次不会重发。超时、网络故障和缺少回执时不做推测性补发。
 
 - `不聚合`：始终逐链接独立发送。
 - `全部聚合`：普通图片、视频和文本使用 `Nodes` 消息集合发送，大媒体仍按 `download.large_video_threshold_mb` 单独发送；语音和音频文件始终单独发送。
@@ -207,9 +211,9 @@ V2EX 的 `likes` 表示感谢数。匿名回复接口按楼层返回，分页参
 
 `message.archive.command` 为空时关闭 ZIP 功能。配置命令后，用户必须引用含可解析链接的消息，并发送一条只包含该命令的消息；命令与 `admin.clean_cache_keyword` 相同时会被禁用。归档流程会按当前平台输出模式过滤链接并尝试下载原始媒体，不构建聊天节点，但在 `message.opening.enable` 开启时发送一次 `message.opening.archive_content`，也不会注册普通媒体中转 Token 或继承聊天的字段可见性和“视频仅发送封面”策略。`archive_builder.py` 在工作线程中以固定 `media_parser/序号_标题/` 布局写入 ZIP；每条链接生成 `metadata.txt` 与白名单化的 `details.json`，失败媒体记录链接和原因。`message.archive.max_total_size_mb` 限制单次归档媒体总量，配置值会限制在 1–4096 MB。源媒体在发送后立即清理；ZIP 至少保留 300 秒供 AstrBot/协议端延迟拉取，并用持久过期标记回收。
 
-`message.text_metadata.fields` 选择标题、作者、时间、原始链接和简介。默认选择全部五项，只改变展示与翻译输入；访问状态、媒体大小、跳过原因和错误提示不受影响。
+`message.text_metadata.fields` 选择标题、作者、时间、原始链接、简介和 AI 总结。隐藏 AI 总结后，B 站字幕总结也会跳过。访问状态、媒体大小、跳过原因和错误提示不受影响。
 
-`message.text_metadata.render_to_image` 开启后，主流程会在节点构建和翻译完成后收集文本节点，使用 `text_renderer.py` 在缓存目录的 `rendered_text/` 下生成 PNG，再移除已成功渲染的 Plain 节点并发送图片。分享卡和具有正文配图的链接逐条绘制，直接复用下载结果，将图片作为正文块参与测量、分页和绘制。成功后替换对应节点；其余媒体仍单独发送。开启分区渲染时热评、翻译单独出图。普通文字卡继续合并非穿插文本。文字卡和分享卡共用同一页绘制函数。每页先按主题绘制卡面，再绘文字与配图。深蓝磨砂取本页首幅素材的明暗，无配图时生成稳定底景。主题与字体独立选择。引用取原图按会话和解析结果登记，所有分页共用一组按绘制顺序登记的源文件，一小时后由媒体缓存清理器回收。字体大小限制为 16–42；`render_line_spacing` 为行高相对文字高度的倍数（1.0–3.0，默认 1.55），`render_paragraph_spacing` 为段落空行相对行高的倍数（0–3.0，默认 0.5）。`message.text_metadata.render_paginate` 开启时，渲染器按正文行拆分高度超过 1800 像素的图片，页首不保留空行和分隔线，多页时在底部标注页码并以 `_pNN` 后缀命名；关闭时保持单张输出。图片采用简洁阅读卡片，区分文章标题、辅助信息、正文、热评与翻译；测量和绘制共用字号与字重，英文单词和中文标点按实际宽度换行，标题及评论信息尽量与后续正文同页。
+`message.text_metadata.render_to_image` 开启后，主流程会在节点构建和翻译完成后收集文本节点，使用 `text_renderer.py` 在缓存目录的 `rendered_text/` 下生成 PNG，再移除已成功渲染的 Plain 节点并发送图片。分享卡和具有正文配图的链接逐条绘制，直接复用下载结果，将图片作为正文块参与测量、分页和绘制。成功后替换对应节点；其余媒体仍单独发送。开启分区渲染时热评、翻译单独出图。普通文字卡按链接合并正文、热评和译文，不跨链接合图。文字卡和分享卡共用同一页绘制函数。每页先按主题绘制卡面，再绘文字与配图。深蓝磨砂取本页首幅素材的明暗，无配图时生成稳定底景。主题与字体独立选择。引用取原图按会话和解析结果登记，所有分页共用一组按绘制顺序登记的源文件，一小时后由媒体缓存清理器回收。字体大小限制为 16–42；`render_line_spacing` 为行高相对文字高度的倍数（1.0–3.0，默认 1.55），`render_paragraph_spacing` 为段落空行相对行高的倍数（0–3.0，默认 0.5）。`message.text_metadata.render_paginate` 开启时，渲染器按正文行拆分高度超过 1800 像素的图片，页首不保留空行和分隔线，多页时在底部标注页码并以 `_pNN` 后缀命名；关闭时保持单张输出。图片采用简洁阅读卡片，区分文章标题、辅助信息、正文、热评与翻译；测量和绘制共用字号与字重，英文单词和中文标点按实际宽度换行，标题及评论信息尽量与后续正文同页。
 
 创建成品画布前限制单页高度为 16384 像素、单页为 1600 万像素、单次渲染为 20 页及 3200 万像素总量；分页时每页仍不得超过 1800 像素。超出任一预算时抛出可回退异常，保留完整原文本，不分配大画布。渲染超时或取消时观察不可强制停止的线程真实结束，再清理本次输出；重复取消不能跳过清理。B站登录二维码生成也先等待线程结束再删除临时文件。
 
@@ -280,7 +284,9 @@ cache/runtime_manager/bilibili/cookie.json
 - `TranslationConfig`：翻译开关、翻译范围、目标语言、AstrBot 内置或自定义大模型配置。单请求输入上限为 4000 字符、输出上限为 4000 Token，超时为 60 秒，随机性为 0。
 - `AdminConfig`：清理关键词和 debug 模式。
 
-`ConfigManager` 会将 `parsers` 的输出模式归一到 `ParserOutputConfig.modes`。使用 `关闭`、`全部发送`、`仅文本`、`仅富媒体` 四种字符串模式。通常缺省平台使用 `全部发送`；如果显式提供的已知平台全部为 `关闭`，缺省平台也关闭。显式无效模式会安全关闭并记录警告，整个 `parsers` 配置类型无效时关闭全部解析器。`message.packing.mode` 会被归一为 `不聚合`、`全部聚合`、`按条件聚合`；条件阈值按非负整数兜底。现有 `_migrate_message_config()` 在配置解析前处理旧聚合模式和旧 ZIP 命令字段；维护时以现有路径为准，不新增兼容分支。
+`ConfigManager` 从 `parsers.text_platforms`、`media_platforms` 和 `video_without_text` 计算各平台的输出模式。`disabled_platforms` 优先于以上三项。未设置暂停名单时按旧配置运行，文本和媒体都未选择的平台保持关闭。聚合模式继续使用原有的三个内部字符串，平台覆盖值保存在 `message.packing.platform_modes`。
+
+`pages/settings/` 从 `_conf_schema.json` 读取平台列表、字段类型、条件、标签和数值范围。页面通过 AstrBot Bridge 调用 `settings` 与 `settings/save`。`core/webui.py` 只返回凭据是否已配置，按配置版本和字段定义校验修改。写入成功后仅请求重载当前插件，单独报告重载结果。
 
 权限优先级为：管理员直接放行，其次个人白名单、个人黑名单、群组白名单、群组黑名单；均未命中时，白名单开启则拒绝，白名单关闭则放行。管理员 ID 会自动加入用户白名单。权限根配置、白/黑名单子配置、开关值或名单类型无效时整段权限配置 fail-closed，所有消息均拒绝。
 
@@ -300,14 +306,14 @@ cache/runtime_manager/bilibili/cookie.json
 - 将解析异常、无效结果类型、空字典和不符合契约的字段隔离为带 `error` 的 metadata；`None` 与 `SkipParse` 只跳过该链接。
 - 归一 `platform`、`parser_name`、`source_url`、三类媒体 URL 和 headers，并拒绝未知字段及解析器提前写入的下游字段。
 
-`BaseVideoParser` 定义 `can_parse()`、`extract_links()`、`parse()` 接口，提供带原文位置的提链入口 `extract_links_with_positions()`，以及 `_add_range_prefix_to_video_urls()`，可给普通视频候选 URL 或 DASH 子流增加 `range:` 前缀。
+`BaseVideoParser` 定义 `can_parse()`、`extract_links()`、`parse()` 接口。需要保留原文位置的平台可覆盖 `extract_links_with_positions()`。仅文本解析走 `parse_text_only()`，默认复用 `parse()`，平台可按需跳过媒体探测。`_add_range_prefix_to_video_urls()` 可给普通视频候选 URL 或 DASH 子流增加 `range:` 前缀。
 
 `core/parser/platform/` 的模块归属规则：
 
 - 平台解析器：单模块平台为 `platform/<平台>.py`，多模块平台为 `platform/<平台>/parser.py`。
 - 平台辅助模块：只被 1 个平台解析器引用的传输层、签名等模块，放在该平台的子包内，模块名只描述职责。
 - 不新建跨平台共享位置：不存在被 2 个及以上平台解析器共同继承的类或共同导入的模块（`base.py` 与 `utils.py` 除外）。2 个及以上平台需要等价辅助逻辑时各自持有一份实现——抖音与 TikTok 的 URL / 时间戳 / JSON 辅助方法即按此规则各存一份，代价是两份实现可能随时间产生差异，收益是单平台调整不会波及另一平台。
-- 新增平台需要同步修改 `platform/__init__.py` 的导入与 `__all__`、`config_manager.py` 的 `PARSER_OUTPUT_KEYS`、启用状态与 `create_parsers()`、`_conf_schema.json` 的平台配置项，以及 `run_local.py` 的 `PARSER_DISCOVERY_ORDER`；登记顺序与 `AGENTS.md` 的平台分类一致。
+- 新增平台时，同步更新 `platform/__init__.py` 的导入与 `__all__`、`config_manager.py` 的 `PARSER_OUTPUT_KEYS` 与 `create_parsers()`、`_conf_schema.json` 的平台选项与 `message.packing.platform_modes`，以及 `run_local.py` 的 `PARSER_DISCOVERY_ORDER`。面板按 `parsers.text_platforms` 的选项顺序显示平台。
 
 #### AcFun 解析
 
@@ -435,7 +441,7 @@ video_count + image_count ..                  音频
 - `summarize_node_counts()` 统计真正进入合并转发的图片、视频和总节点数量，供按条件聚合判断使用。
 - `archive_builder.py` 直接把 `metadata.file_paths` 中已成功下载的媒体以 `ZIP_STORED` 写入归档，避免额外副本和无效压缩；同时生成 `metadata.txt` 与不含请求头、Cookie、Token、本地路径的 `details.json`。归档前检查请求级总量与可用磁盘空间。
 
-`sender.py` 负责发送，是否进入消息集合由 `main.py` 在节点构建后决定：
+`sender.py` 的 `send_results()` 使用 `LinkBuildMeta.platform` 查询有效发送方式。译文按原始索引写入同一个 `LinkBuildMeta`，即使某条链接没有生成正文，也不会把它的译文移到下一条。
 
 - `message.packing.mode=不聚合`：逐链接独立发送。
 - `message.packing.mode=全部聚合`：使用 `Nodes` 聚合发送普通图片、视频和文本；大媒体、语音与音频文件单独发送。
@@ -471,21 +477,17 @@ parser_output.has_any_output()
   ├─ false -> 返回（管理命令仍可用）
   └─ true  -> 继续
   ↓
-提取当前消息文本 / QQ 卡片 URL
-  ↓
 判断是否为完整 ZIP 归档命令
-  ├─ 是 -> 只从被引用消息提链；无链接时提示后返回
-  └─ 否 -> ParserManager.extract_all_links()
-           ├─ 当前消息有链接 -> 进入触发判断
+  ├─ 是 -> 只从被引用消息提链，无链接时提示后返回
+  └─ 否 -> TriggerConfig.should_parse() 未通过时仅处理管理员回复
+           ↓
+         按消息段顺序提取文本和 QQ 分享卡片，交给 ParserManager.extract_all_links()
+           ├─ 当前消息有链接 -> 继续
            └─ 当前消息无链接
                ├─ reply_trigger=true 且当前消息含关键词 -> 从 Reply.message_str / Reply.chain 卡片提链
                └─ 仍无链接 -> admin_cookie_assist.handle_admin_reply() -> 返回
   ↓
 按 parsers 输出模式过滤无输出链接
-  ↓
-普通解析调用 TriggerConfig.should_parse(original_message_text)，ZIP 命令跳过此判断
-  ├─ false -> 返回
-  └─ true  -> 继续
   ↓
 ParseRecordManager.filter_links()
   ├─ 同标准链接或同用户超出时间窗限制 -> 跳过对应链接
@@ -495,7 +497,7 @@ ParseRecordManager.filter_links()
   ├─ 禁用、空列表、非 OneBot 群消息或无协议消息 ID -> 跳过回应
   └─ 调用 set_msg_emoji_like，携带事件机器人 self_id 路由，每次最多等待 5 秒；协议错误不阻断解析，取消向上传播；父流程结束或插件停止时取消并回收未完成回应任务
   ↓
-创建 aiohttp.ClientSession
+普通解析按 message.opening.enable 发送一次开场语，创建 aiohttp.ClientSession
   ↓
 ParserManager.parse_text(parse_text, session, links_with_parser)
   ↓
@@ -520,20 +522,16 @@ ZIP 命令?
   │        -> send_zip_result() -> 源媒体立即清理，ZIP 至少延迟 300 秒清理
   └─ 否 -> media_relay.enable 时 register_files_with_token_service()
            ↓
-         build_all_nodes() + 等待翻译
+         等待翻译 -> build_all_nodes(..., translation_nodes=...)
            ↓
          message.text_metadata.render_to_image=true?
-           ├─ 是 -> 分享卡或正文配图逐链接绘制；开启分区时单独绘制热评与翻译；其余合并文本节点 -> Pillow 生成 PNG（可分页）-> 成功后移除 Plain 节点
+           ├─ 是 -> 逐链接渲染正文和译文，支持分区和分页，成功后移除对应 Plain 节点
            └─ 否/失败 -> 保留原文本节点
            ↓
-         summarize_node_counts()
-           ↓
-         按 message.packing.mode 与条件阈值选择发送路径
-           ├─ 聚合 -> send_aggregated_results()
-           └─ 独立 -> send_individual_results()
-                        └─ 可按 message.quote_user_message 引用用户消息
-           ↓
-         send_translation_results()
+         MessageSender.send_results()
+           ├─ AggregationConfig.mode_for() 选择平台策略或全局默认值
+           ├─ 按策略对连续链接分组，按条件模式统计本组节点
+           └─ 按原链接顺序发送正文、媒体和译文
   ↓
 finally 清理 metadata.file_paths、节点文件和渲染图片，并收束翻译任务
   ├─ ZIP -> 源媒体立即清理，已发送 ZIP 保留至少 300 秒
@@ -550,7 +548,7 @@ finally 清理 metadata.file_paths、节点文件和渲染图片，并收束翻�
 文本
   ↓
 LinkRouter.extract_links_with_parser()
-  ├─ 遍历 parser.extract_links()
+  ├─ 遍历 parser.extract_links_with_positions()
   ├─ 机器人自发消息由 main.py 按发送者身份提前跳过
   ├─ 过滤直播链接
   ├─ 按出现位置排序
@@ -558,10 +556,10 @@ LinkRouter.extract_links_with_parser()
   ↓
 ParserManager.parse_text()
   ├─ 按 URL 去重
-  ├─ 并发 parser.parse(session, url)
+  ├─ 共用解析并发限制，按输出模式调用 parse_text_only() 或 parse()
   ├─ SkipParse -> 跳过
   ├─ 普通异常 -> error metadata
-  └─ 成功结果 -> _normalize_metadata()
+  └─ 成功结果 -> _normalize_metadata() -> 按解析器和作品地址去重，保留分 P
 ```
 
 ### 3.3 下载处理链
@@ -604,7 +602,9 @@ local_items 并发下载
 ```text
 processed_metadata_list
   ↓
-build_all_nodes()
+等待 translation_task，调用 build_translation_nodes_for_all()
+  ↓
+build_all_nodes(..., translation_nodes=...)
   ├─ build_media_nodes()
   │   ├─ token URL
   │   ├─ local file
@@ -617,19 +617,16 @@ build_all_nodes()
   ├─ 判定大媒体
   └─ 分类 temp_files/video_files
   ↓
-等待 translation_task，调用 build_translation_nodes_for_all()
+按链接渲染正文、热评和译文，保留图文顺序
   ↓
-可选 text_renderer.py 将基础文本、热评与翻译合并为 PNG，正文配图在原位置嵌入长图
+MessageSender.send_results()
+  ├─ 非 OneBot 或大视频结果 -> 逐条发送
+  └─ 其他结果按相邻链接的实际发送策略分组
+      ├─ 逐条发送 -> 保留图集分组及正文引用
+      ├─ 按条件合并 -> 对本组调用 summarize_node_counts() 判定
+      └─ 合并转发 -> 同组正文、媒体和译文组成 Nodes，音频与文件单发
   ↓
-summarize_node_counts()
-  ↓
-AggregationConfig.should_aggregate_nodes()
-  ↓
-MessageSender
-  ├─ 需要聚合 -> send_aggregated_results()
-  └─ 独立发送 -> send_individual_results()
-  ↓
-send_translation_results() 发送未被渲染为图片的翻译节点
+按 OneBot 图片大小分批，明确拒绝时仅逐条补发被拒绝的批次
 ```
 
 ### 3.5 清理与终止链
@@ -809,9 +806,9 @@ metadata.proxy_url > ConfigManager.proxy.address
 
 ### 5.1 并发模型
 
-- `ParserManager.parse_text()` 对去重后的链接并发解析。
+- `ParserManager.parse_text()` 对去重后的链接并发解析，同一实例在不同平台和请求之间共用 `Config.PARSER_MAX_CONCURRENT` 个解析名额。
 - Pixiv 等平台解析器使用 `Config.PARSER_MAX_CONCURRENT` 控制单平台解析并发，Pixiv 每个作品会依次请求元信息和分页图片接口。
-- `main.py` 在至少一条 metadata 启用富媒体输出时并发处理各条 metadata；普通开场语在解析前按已接受的链接逐条发送，ZIP 流程使用独立的打包文本但共享开关。
+- 单次消息的所有链接共用一次开场语。至少一个结果需要媒体时，下载管理器只处理启用媒体输出的链接。ZIP 归档使用独立提示。
 - `DownloadManager` 使用实例级 `_download_semaphore` 限制所有本地媒体下载总并发。
 - Range 下载在严格能力探测后使用分片级 semaphore；服务器忽略 Range 时不会读取 N 份完整正文。
 - DASH 音视频子流并发下载。

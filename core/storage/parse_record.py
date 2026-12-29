@@ -307,7 +307,7 @@ class ParseRecordManager:
                     "unknown"
                 )
                 source_url = metadata.get("source_url") or ""
-                final_url = metadata.get("url") or ""
+                final_url = metadata.get("resolved_url") or metadata.get("url") or ""
                 source_key = self.build_link_key(source_url, parser_name)
                 final_key = self.build_link_key(final_url, parser_name)
                 if (
