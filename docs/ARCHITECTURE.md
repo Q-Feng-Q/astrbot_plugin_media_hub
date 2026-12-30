@@ -50,6 +50,7 @@ astrbot_plugin_media_hub/
 ├── main.py                          # AstrBot 插件入口与生命周期
 ├── _conf_schema.json                # AstrBot 配置 schema
 ├── metadata.yaml                    # 插件清单与 AstrBot 版本范围
+├── logo.png                         # 插件列表与 README 图标，面板使用 pages/settings/logo.svg
 ├── requirements.txt                 # Python 运行依赖
 ├── run_local.py                     # 本地调试入口，递归发现平台解析器
 ├── pages/settings/                  # 媒体解析中枢面板，包含平台开关、发送策略和分组表单

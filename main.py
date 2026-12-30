@@ -72,7 +72,7 @@ if _plugin_directory.parent.name in {"plugins", "reserved_plugins"}:
     "astrbot_plugin_media_hub",
     "Q-Feng-Q",
     "聚合解析平台分享内容，发送视频、音频、图片与文本",
-    "1.19.1",
+    "1.19.2",
 )
 class VideoParserPlugin(Star):
     def __init__(self, context: Context, config: dict):

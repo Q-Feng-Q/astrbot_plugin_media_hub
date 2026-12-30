@@ -1,6 +1,6 @@
 <div align="center">
 
-![仓库浏览计数](https://count.getloli.com/@astrbot_plugin_media_hub?name=astrbot_plugin_media_hub&theme=minecraft&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
+<img src="./logo.png" width="96" height="96" alt="Uu">
 
 # 媒体解析中枢
 
@@ -11,9 +11,11 @@
 [![License](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![AstrBot](https://img.shields.io/badge/AstrBot-Plugin-orange.svg)](https://github.com/AstrBotDevs/AstrBot)
-[![Version](https://img.shields.io/badge/Version-v1.19.1-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v1.19.2-green.svg)](CHANGELOG.md)
 
 [快速开始](#quick-start) · [支持平台](#platforms) · [默认行为](#defaults) · [常用配置](#settings) · [发送方式](#delivery) · [高级功能](#advanced)
+
+![仓库浏览计数](https://count.getloli.com/@astrbot_plugin_media_hub?name=astrbot_plugin_media_hub&theme=minecraft&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
 
 </div>
 
