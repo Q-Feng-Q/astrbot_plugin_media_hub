@@ -34,6 +34,7 @@ from .core.storage import (
 )
 from .core.storage.original_images import OriginalImages
 from .core.storage.retry import RetryBook
+from .core.storage.result_cache import ResultCache, content_profile
 from .core.constants import Config
 from .core.metadata_visibility import text_metadata_field_enabled
 from .core.parser.platform.steam import fetch_developer_profile
@@ -41,6 +42,7 @@ from .core.message_adapter.body_links import collect_body_links
 from .core.message_adapter.rich_card import build_card_content, comment_node_blocks, text_card_blocks
 from .core.message_adapter.sender import MessageDeliveryError, MessageSender
 from .core.message_adapter.shared_images import SharedImageDelivery
+from .core.message_adapter.render_cache import remember_layout, restore_layout
 from .core.message_adapter.node_builder import (
     build_all_nodes,
     build_text_node,
@@ -75,7 +77,7 @@ if _plugin_directory.parent.name in {"plugins", "reserved_plugins"}:
     "astrbot_plugin_media_hub",
     "Q-Feng-Q",
     "聚合解析平台分享内容，发送视频、音频、图片与文本",
-    "1.21.0",
+    "1.22.0",
 )
 class VideoParserPlugin(Star):
     def __init__(self, context: Context, config: dict):
@@ -123,9 +125,16 @@ class VideoParserPlugin(Star):
         self._active_media_flows = 0
         self._cache_cleanup_lock = asyncio.Lock()
         rate_limit = cfg.parse_rate_limit
+        self.results = ResultCache(
+            cfg.download.cache_dir if cfg.download.cache_dir_available else "",
+            rate_limit.same_link.window_seconds if rate_limit.reuse_results else 0,
+            content_profile(config),
+            max(Config.FILE_SEND_GRACE_SECONDS, cfg.relay.file_token_ttl if cfg.relay.enabled else 0),
+        )
         self.parse_record_manager = ParseRecordManager(
             record_file=rate_limit.record_file,
-            same_link_max_count=rate_limit.same_link.max_count,
+            # 复用开启时，旧次数记录不应拦住缓存修复或临时不可写时的重试。
+            same_link_max_count=0 if rate_limit.reuse_results else rate_limit.same_link.max_count,
             same_link_window_seconds=rate_limit.same_link.window_seconds,
             same_user_max_count=rate_limit.same_user.max_count,
             same_user_window_seconds=rate_limit.same_user.window_seconds,
@@ -278,7 +287,9 @@ class VideoParserPlugin(Star):
             while True:
                 self.retries.prune()
                 async with self._cache_cleanup_lock:
-                    if self._active_media_flows == 0:
+                    if self._active_media_flows == 0 and not self.results.pending:
+                        await self.results.restore()
+                        self.results.prune()
                         await self._run_blocking_to_completion(
                             self._cleanup_expired_cache_once
                         )
@@ -459,10 +470,17 @@ class VideoParserPlugin(Star):
         """后台启动翻译并与下载并行，使用副本隔离解析元数据。"""
         if not self.config_manager.translation.enabled:
             return None, []
-        translation_metadata_list = copy.deepcopy(metadata_list)
+        translation_metadata_list = [
+            item.get("_cache_translation") or {} if item.get("_cache_hit") else copy.deepcopy(item)
+            for item in metadata_list
+        ]
+        fresh = [rendered for source, rendered in zip(metadata_list, translation_metadata_list)
+                 if not source.get("_cache_hit")]
+        if not fresh:
+            return None, translation_metadata_list
         task = asyncio.create_task(
             self.metadata_translator.translate_metadata_list(
-                translation_metadata_list,
+                fresh,
                 event_context=self._event_context(event),
             )
         )
@@ -486,7 +504,7 @@ class VideoParserPlugin(Star):
         translation_metadata_list,
     ):
         if task is None:
-            return []
+            return build_translation_nodes_for_all(translation_metadata_list) if translation_metadata_list else []
         try:
             await task
         except asyncio.CancelledError:
@@ -618,13 +636,15 @@ class VideoParserPlugin(Star):
                 rebuilt.extend(run_nodes)
             else:
                 images = []
-                for _ in paths:
+                for path in paths:
                     reference = next(reference_iter)
                     images.append(
                         Image.fromURL(reference)
                         if reference.lower().startswith(("http://", "https://"))
                         else Image.fromFileSystem(reference)
                     )
+                    if link_meta is not None:
+                        link_meta.setdefault("image_files", {})[id(images[-1])] = path
                 if link_meta and any(node is text_node for node in run_nodes):
                     link_meta["metadata_text_node"] = images[0]
                 rebuilt.extend(images)
@@ -639,6 +659,7 @@ class VideoParserPlugin(Star):
         """整条结果成功绘制后再替换其节点，并让每一页关联相同的原图集合。"""
         settings = cfg.message.text_metadata
         appid = metadata.get("steam_developer_appid")
+        source_metadata = metadata
         if (appid and settings.render_layout == "分享卡" and not metadata.get("author_avatar_url")
                 and text_metadata_field_enabled(metadata, "author")):
             name, avatar = await fetch_developer_profile(
@@ -685,9 +706,12 @@ class VideoParserPlugin(Star):
         pages = [MessageSender._image_from_reference(ref) for ref in refs]
         if not pages:
             raise ValueError("未生成可发送的卡片")
+        link.setdefault("image_files", {}).update({id(node): path for node, path in zip(pages, paths)})
         if sender and sender.originals and ((embedded and settings.original_keyword) or links):
             source_files = [originals.get(path, path) for path in embedded] if settings.original_keyword else []
             token = await self._run_blocking_to_completion(sender.originals.save, source_files, links)
+            source_metadata["_card_originals"] = source_files
+            source_metadata["_card_links"] = links
             for page in pages:
                 sender.page_tokens[page.file] = token
 
@@ -718,6 +742,23 @@ class VideoParserPlugin(Star):
             metadata = metadata_list[link["metadata_index"]]
             nodes = link["link_nodes"]
             translations = link["translations"]
+            before = [*nodes, *translations]
+            card = metadata.get("_cache_card") if metadata.get("_cache_hit") else None
+            if card:
+                try:
+                    refs, registered = await self._rendered_image_references(card["pages"], cfg, prefer_local_images)
+                    pages = [MessageSender._image_from_reference(ref) for ref in refs]
+                    if sender and sender.originals and card["indexed"]:
+                        token = await self._run_blocking_to_completion(
+                            sender.originals.save, card["originals"], card["body_links"],
+                        )
+                        for index in card["indexed"]:
+                            sender.page_tokens[pages[index].file] = token
+                    restore_layout(link, before, card, pages)
+                    relay_registered |= registered
+                    continue
+                except (OSError, IndexError, KeyError, ValueError, TypeError) as exc:
+                    logger.warning(f"复用卡片失败，重新排版（{type(exc).__name__}）")
             comments = comment_node_blocks(link, metadata)
             if (not metadata.get("error") and metadata.get("_enable_text_metadata", True)
                     and (settings.render_layout == "分享卡" or link["inline_images"])):
@@ -727,6 +768,7 @@ class VideoParserPlugin(Star):
                     )
                     relay_registered |= registered
                     if not separate:
+                        remember_layout(link, before, metadata, sender)
                         continue
                 except (ImportError, OSError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:
                     self.logger.warning(f"图文渲染失败，保留配图并使用文字版式：{exc}")
@@ -738,8 +780,9 @@ class VideoParserPlugin(Star):
                 )
                 if translations:
                     relay_registered |= await self._render_nodes_in_place(
-                        translations, build_result, cfg, prefer_local_images=prefer_local_images,
+                        translations, build_result, cfg, link_meta=link, prefer_local_images=prefer_local_images,
                     )
+                remember_layout(link, before, metadata, sender)
                 continue
 
             try:
@@ -755,11 +798,13 @@ class VideoParserPlugin(Star):
                 continue
             if pages:
                 # 渲染成功后再去掉原文。独立图集和文字卡分页分别分组。
+                link.setdefault("image_files", {}).update({id(node): path for node, path in zip(pages, paths)})
                 strip_text_metadata_nodes([nodes], [translations])
                 link["separate_gallery_ids"] = {id(node) for node in nodes if isinstance(node, Image)}
                 nodes[:0] = pages
                 link["metadata_text_node"] = pages[0]
                 link["preserve_order"] = True
+                remember_layout(link, before, metadata, sender)
         return relay_registered
 
     def _metadata_has_output_candidate(self, metadata: Dict[str, Any]) -> bool:
@@ -929,6 +974,7 @@ class VideoParserPlugin(Star):
         translation_metadata_list,
         trace: ParseTrace,
         turn: Optional[asyncio.Event] = None,
+        batch=None,
         card_title_matched: bool = False,
     ) -> None:
         """下载、构建和发送结果，并统一管理任务及文件生命周期。"""
@@ -949,6 +995,7 @@ class VideoParserPlugin(Star):
             sender = MessageSender(
                 OriginalImages(cfg.download.cache_dir, self._original_scope(event)),
                 shared_images=self.message_sender.shared_images,
+                inline_video_lock=self.message_sender.inline_video_lock,
             )
 
         try:
@@ -973,14 +1020,14 @@ class VideoParserPlugin(Star):
                     )
 
             should_process_rich_media = any(
-                bool(metadata.get("_enable_rich_media", True))
+                bool(metadata.get("_enable_rich_media", True)) and not metadata.get("_cache_hit")
                 for metadata in metadata_list
             )
             if should_process_rich_media:
                 trace.step("下载媒体")
 
                 async def process_single(metadata: Dict[str, Any]):
-                    if metadata.get("error") or not metadata.get(
+                    if metadata.get("_cache_hit") or metadata.get("error") or not metadata.get(
                         "_enable_rich_media", True
                     ):
                         return metadata
@@ -1012,17 +1059,29 @@ class VideoParserPlugin(Star):
                 processed_metadata_list = await asyncio.gather(
                     *(process_single(metadata) for metadata in metadata_list)
                 )
-            else:
+            elif not any(row.get("_cache_hit") for row in metadata_list):
                 trace.step("仅文本输出，跳过下载")
 
             if turn is not None:
                 await turn.wait()
             trace.media_status(processed_metadata_list)
 
-            if cfg.translation.summary_categories - {"repository"}:
-                await self.content_summarizer.apply(processed_metadata_list, self._event_context(event))
-            if cfg.translation.video_summary_enabled:
-                await self.video_summarizer.apply(processed_metadata_list, self._event_context(event))
+            fresh = [item for item in processed_metadata_list if not item.get("_cache_hit")]
+            if fresh and cfg.translation.summary_categories - {"repository"}:
+                await self.content_summarizer.apply(fresh, self._event_context(event))
+            if fresh and cfg.translation.video_summary_enabled:
+                await self.video_summarizer.apply(fresh, self._event_context(event))
+
+            async def cache_results(indices):
+                if not batch or not self.results.enabled:
+                    return
+                saved = 0
+                for idx in indices:
+                    item = processed_metadata_list[idx]
+                    translated = translation_metadata_list[idx] if idx < len(translation_metadata_list) else None
+                    saved += await self.results.store(batch, item, translated)
+                if saved:
+                    trace.step("已保存解析结果", f"{saved} 条，保留 {self.results.seconds} 秒")
 
             if zip_requested:
                 trace.step("生成归档")
@@ -1031,6 +1090,7 @@ class VideoParserPlugin(Star):
                     translation_task,
                     translation_metadata_list,
                 )
+                await cache_results(range(len(processed_metadata_list)))
                 archive_task = asyncio.create_task(
                     asyncio.to_thread(
                         build_zip_archive,
@@ -1118,12 +1178,14 @@ class VideoParserPlugin(Star):
             relay_registered |= await self._render_text_metadata_output(
                 build_result, cfg, processed_metadata_list, session, sender, prefer_local_images,
             )
+            await cache_results(link["metadata_index"] for link in build_result.link_metadata)
             trace.step("发送结果", f"{len(build_result.link_metadata)} 条解析结果")
             failed_sends = await sender.send_results(
                 event,
                 build_result.link_metadata,
                 aggregation=cfg.message.aggregation,
                 video_send_mode=cfg.message.media_display.video_send_mode,
+                onebot_video_transport=cfg.message.media_display.onebot_video_transport,
                 image_send_mode=cfg.message.media_display.image_send_mode,
                 quote_message_id=quote_source_message_id if settings.quote_user_message else "",
                 forward_video_limit_mb=cfg.message.media_display.forward_video_limit_mb,
@@ -1182,6 +1244,7 @@ class VideoParserPlugin(Star):
                     build_temp_files,
                     build_video_files,
                 )
+                all_files = [path for path in all_files if not self.results.owns(path)]
                 if all_files:
                     has_audio_files = bool(
                         not zip_requested and build_result is not None
@@ -1218,7 +1281,8 @@ class VideoParserPlugin(Star):
         """用实际群聊或私聊标识隔离原图，不受群内按成员分隔模型会话的影响。"""
         group = event.get_group_id()
         target = f"群:{group}" if group else event.unified_msg_origin
-        return f"{event.get_platform_id()}:{event.get_self_id()}:{target}"
+        platform = getattr(event, "get_platform_id", event.get_platform_name)()
+        return f"{platform}:{event.get_self_id()}:{target}"
 
     async def _send_quoted_originals(self, event: AstrMessageEvent, reply: Reply, cfg, *, links: bool = False) -> bool:
         """查找当前会话中被引用结果的原图或正文链接。"""
@@ -1344,7 +1408,7 @@ class VideoParserPlugin(Star):
         cleanup_result = None
         cleanup_error = None
         async with self._cache_cleanup_lock:
-            if self._active_media_flows:
+            if self._active_media_flows or self.results.pending:
                 busy = True
             else:
                 try:
@@ -1353,6 +1417,7 @@ class VideoParserPlugin(Star):
                         cache_dir,
                     )
                     self.retries.tickets.clear()
+                    self.results.clear()
                 except Exception as exc:
                     cleanup_error = exc
                     logger.warning(f"管理员清理缓存失败: {exc}")
@@ -1526,17 +1591,50 @@ class VideoParserPlugin(Star):
         await trace.begin_output(force=True)
         trace.platforms = list(dict.fromkeys(parser.name for _, parser in links_with_parser))
         trace.step("识别完成", f"{len(links_with_parser)} 条链接")
+        # 先检查触发条件、权限和平台开关，再领取作品。模型输出按会话隔离。
+        namespace = ":zip" if zip_requested else ":chat"
+        if cfg.translation.enabled or cfg.translation.summary_categories or cfg.translation.video_summary_enabled:
+            namespace += ":" + self._original_scope(event)
+        async with self._cache_cleanup_lock:
+            batch = await self.results.begin(links_with_parser, namespace)
+        try:
+            if batch.busy:
+                await self._notify_processing(event, trace, batch)
+            if not batch.links:
+                return
+            await self._handle_batch(
+                event, trace, batch, cfg, parse_text, quote_source_message_id, zip_requested, card_title_matched,
+            )
+        finally:
+            batch.release()
+
+    @staticmethod
+    async def _notify_processing(event, trace, batch):
+        trace.target, trace.outcome = "", "已在解析，请稍后。"
+        if not batch.notified:
+            batch.notified = True
+            await event.send(event.plain_result(trace.outcome))
+
+    async def _handle_batch(
+        self, event, trace, batch, cfg, parse_text, quote_source_message_id, zip_requested, card_title_matched,
+    ):
+        links_with_parser = batch.links
+        if self.results.seconds and not self.results.enabled:
+            trace.step("结果复用不可用", "请检查媒体缓存目录的读写权限，本次将重新解析")
         rate_limit_user_key = ParseRecordManager.build_user_key(
             event.get_platform_name(),
-            sender_id,
+            event.get_sender_id(),
         )
         if self.parse_record_manager.enabled:
-            links_with_parser, blocked_links = await asyncio.to_thread(
+            fresh = [(url, parser) for url, parser in links_with_parser if url not in batch.hits]
+            allowed, blocked_links = await asyncio.to_thread(
                 self.parse_record_manager.filter_links,
-                links_with_parser,
+                fresh,
                 user_key=rate_limit_user_key,
                 user_attempt_recorded=card_title_matched,
             )
+            ready = set(batch.hits) | {url for url, _ in allowed}
+            links_with_parser = [(url, parser) for url, parser in links_with_parser if url in ready]
         else:
             blocked_links = []
         if blocked_links and cfg.admin.debug_active:
@@ -1547,24 +1645,20 @@ class VideoParserPlugin(Star):
                 )
         if not links_with_parser:
             trace.target = "parse_rate_limit"
-            trace.outcome = "全部链接触发频率限制"
-            if cfg.admin.debug_active:
-                self.logger.debug("所有可解析链接均被解析频率限制拦截")
-            if zip_requested:
-                await event.send(
-                    event.plain_result(
-                        "引用消息中的链接当前触发了解析频率限制，请稍后再试。"
-                    )
-                )
+            trace.outcome = ("你的解析请求过于频繁，请稍后再试。" if any(
+                block.scope == "user" for block in blocked_links
+            ) else "同一链接已达到解析次数限制，请稍后再试。")
+            await event.send(event.plain_result(trace.outcome))
             return
 
         reaction_task = None
-        if cfg.message.reaction.enabled and cfg.message.reaction.emoji_ids:
+        needs_parse = any(url not in batch.hits for url, _ in links_with_parser)
+        if needs_parse and cfg.message.reaction.enabled and cfg.message.reaction.emoji_ids:
             reaction_task = asyncio.create_task(self._send_reaction_emoji(event))
             self._reaction_tasks.add(reaction_task)
             reaction_task.add_done_callback(self._reaction_tasks.discard)
         try:
-            if not zip_requested and links_with_parser:
+            if needs_parse and not zip_requested:
                 await self._send_opening_message(
                     event, cfg.message.opening.content, links_with_parser[0][1].name,
                 )
@@ -1572,7 +1666,8 @@ class VideoParserPlugin(Star):
             if cfg.admin.debug_active:
                 self.logger.debug(f"提取到 {len(links_with_parser)} 个可解析链接")
 
-            trace.step("解析作品", f"通过检查 {len(links_with_parser)} 条，限频 {len(blocked_links)} 条")
+            trace.step("解析作品" if needs_parse else "读取已解析结果",
+                       f"通过检查 {len(links_with_parser)} 条，限频 {len(blocked_links)} 条")
             timeout = aiohttp.ClientTimeout(total=Config.DEFAULT_TIMEOUT)
             # 保留媒体重定向地址中的签名编码，由 aiohttp 继续处理跳转及跨域认证。
             async with aiohttp.ClientSession(
@@ -1580,13 +1675,13 @@ class VideoParserPlugin(Star):
             ) as session:
                 await self._parse_and_deliver_groups(
                     event, session, trace, links_with_parser, parse_text, cfg,
-                    quote_source_message_id, zip_requested, card_title_matched,
+                    quote_source_message_id, zip_requested, card_title_matched, batch,
                 )
         finally:
             await self._cancel_background_task(reaction_task, "表情回应")
 
     async def _parse_and_deliver_groups(
-        self, event, session, trace, links, text, cfg, quote_id, archive, card_title_matched,
+        self, event, session, trace, links, text, cfg, quote_id, archive, card_title_matched, batch,
     ) -> None:
         """并发解析，按原文顺序判重，最多提前两组下载。仅当前组可发送。"""
         groups = delivery_groups(
@@ -1613,14 +1708,28 @@ class VideoParserPlugin(Star):
         async def process(index, group, part):
             try:
                 # 解析器内部已有并发上限。此处的顺序屏障只约束判重与发送。
+                fresh = [(url, parser) for url, parser in group if url not in batch.hits]
                 items = await self.parser_manager.parse_text(
-                    text, session, links_with_parser=group, text_only_platforms=text_only,
-                )
+                    text, session, links_with_parser=fresh, text_only_platforms=text_only,
+                ) if fresh else []
+                if len(fresh) != len(group):
+                    order = {url: n for n, (url, _) in enumerate(group)}
+                    items.extend(batch.hits[url] for url, _ in group if url in batch.hits)
+                    items.sort(key=lambda row: order.get(row.get("source_url") or row.get("url"), len(order)))
                 if index:
                     await prepared[index - 1].wait()
                 if index >= 3:
                     await turns[index - 2].wait()
-                distinct = unique_results(items, seen)
+                before = batch.busy
+                resolved = await batch.resolve(items)
+                if batch.busy > before:
+                    await self._notify_processing(event, part, batch)
+                    if not resolved:
+                        return
+                distinct = unique_results(resolved, seen)
+                hits = sum(bool(item.get("_cache_hit")) for item in distinct)
+                if hits:
+                    part.step("复用已解析结果", f"{hits} 条，跳过解析、下载和模型调用")
                 if items and not distinct:
                     part.status = "duplicate"
                     part.step("跳过重复作品")
@@ -1640,7 +1749,7 @@ class VideoParserPlugin(Star):
                             return
                 prepared[index].set()
                 await self._deliver_group(
-                    event, session, part, distinct, cfg, quote_id, archive, card_title_matched, turns[index],
+                    event, session, part, distinct, cfg, quote_id, archive, card_title_matched, turns[index], batch,
                 )
             except Exception as exc:
                 if total == 1:
@@ -1651,6 +1760,7 @@ class VideoParserPlugin(Star):
                 part.step("单组处理失败", type(exc).__name__)
             finally:
                 prepared[index].set()
+                batch.finish_group(group)
 
         tasks = [asyncio.create_task(process(i, group, parts[i])) for i, group in enumerate(groups)]
         try:
@@ -1670,7 +1780,7 @@ class VideoParserPlugin(Star):
 
     async def _deliver_group(
         self, event, session, trace, metadata_list, cfg, quote_source_message_id,
-        zip_requested, card_title_matched, turn,
+        zip_requested, card_title_matched, turn, batch,
     ) -> None:
         self._trigger_bilibili_cookie_assist_if_needed()
         if not metadata_list:
@@ -1718,8 +1828,9 @@ class VideoParserPlugin(Star):
                 )
             return
 
-        if cfg.translation.repository_summary:
-            await self.repository_summarizer.apply(metadata_list, self._event_context(event))
+        fresh = [item for item in metadata_list if not item.get("_cache_hit")]
+        if fresh and cfg.translation.repository_summary:
+            await self.repository_summarizer.apply(fresh, self._event_context(event))
         translation_task, translation_metadata_list = self._start_translation_task(
             metadata_list, event
         )
@@ -1736,6 +1847,7 @@ class VideoParserPlugin(Star):
                 translation_metadata_list=translation_metadata_list,
                 trace=trace,
                 turn=turn,
+                batch=batch,
                 card_title_matched=card_title_matched,
             )
         finally:

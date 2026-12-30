@@ -108,6 +108,8 @@ class MediaPolicyTests(unittest.IsolatedAsyncioTestCase):
             await validator.validate_media_response(SimpleNamespace(status=403), url, is_video=True)
             safe.warning("检查 %s %s", url, {"Cookie": "test-cookie", "Authorization": "Bearer test-auth"})
             safe.error("/api/file/private-token?token=test-alias")
+            safe.warning("获取%s失败", url)
+            safe.warning("无法读取Cookie=test-cookie")
             try:
                 raise asyncio.TimeoutError(url)
             except asyncio.TimeoutError:

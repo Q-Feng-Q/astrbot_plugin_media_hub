@@ -7,9 +7,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 _PLUGIN_TAG = "astrbot_plugin_media_hub"
-_URL = re.compile(r"""(?i)\b(?:https?|socks5h?)://[^\s<>"'，。；]+""")
+_URL = re.compile(r"""(?i)(?:https?|socks5h?)://[^\s<>"'，。；]+""")
 _SECRET = re.compile(
-    r"""(?ix)\b(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key|api[_-]?key|"""
+    r"""(?ix)(?<![a-z0-9_])(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key|api[_-]?key|"""
     r"""access[_-]?token|refresh[_-]?token|xsec_token|token|sign(?:ature)?|password|sessdata|bili_jct)"""
     r"""["']?\s*[:=]\s*[^\r\n]*"""
 )

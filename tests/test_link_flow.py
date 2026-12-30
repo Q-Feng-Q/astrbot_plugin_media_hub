@@ -20,6 +20,7 @@ from astrbot_plugin_media_hub.main import VideoParserPlugin
 class GroupFlowTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.plugin = VideoParserPlugin(SimpleNamespace(), {
+            "parse_rate_limit": {"same_link": {"reuse_results": False}},
             "parsers": {"text_platforms": ["bilibili", "xiaohongshu", "douyin"], "media_platforms": []},
             "message": {"packing": {"mode": "不聚合"}, "opening": {"enable": False}},
         })

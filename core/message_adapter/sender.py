@@ -20,6 +20,7 @@ from ..storage.retry import RetryBook, RetryFile, fingerprint
 from ..types import LinkBuildMeta, VideoDelivery
 from .node_builder import is_pure_image_gallery, summarize_node_counts
 from .shared_images import SharedImageDelivery
+from . import onebot_video
 
 if TYPE_CHECKING:
     from ..config_manager import AggregationConfig
@@ -55,8 +56,11 @@ def _unconfirmed(error: Exception) -> bool:
 def _path_error(error: Exception) -> bool:
     text = _response_text(error)
     return any(word in text for word in (
-        "enoent", "eacces", "no such file", "file not found",
+        "enoent", "eacces", "enotdir", "no such file", "file not found", "failed to read file",
+        "file does not exist", "failed to open file", "invalid file path", "cannot find the file",
         "文件不存在", "文件路径不存在", "路径不存在", "无法读取", "无权读取", "找不到文件",
+        "文件或目录不存在", "获取本地文件失败", "无法获取文件", "找不到指定的文件", "本地文件不可用",
+        "读取文件失败", "文件读取失败", "文件路径无效", "获取文件失败", "文件下载失败", "下载文件失败",
     ))
 
 
@@ -67,6 +71,7 @@ class _Delivery:
     trace: Optional["ParseTrace"] = None
     timeout: float = 0
     prefer_file: bool = True
+    transport: str = "自动"
     attachments: dict[int, File] = field(default_factory=dict)
     videos: dict[int, VideoDelivery] = field(default_factory=dict)
     succeeded: int = 0
@@ -143,7 +148,11 @@ class _Delivery:
         advice = []
         if unknown:
             advice.append("未收到确定回执，为避免重复未重发")
-        if any(_path_error(error) for _, error in self.errors):
+        if self.transport == "仅 AstrBot" and any(
+            "视频" in kind and _path_error(error) for kind, error in self.errors
+        ):
+            advice.append("协议端无法读取视频，请将 OneBot 视频文件传输改为自动或分块优先")
+        elif any(_path_error(error) for _, error in self.errors):
             advice.append("请检查协议端能否读取共享目录或媒体中转地址")
         elif failed and "视频" in types:
             advice.append("请检查文件大小、发送权限和媒体中转设置")
@@ -154,8 +163,10 @@ class MessageSender:
     """消息发送器，封装统一的私聊/群聊发送接口。"""
 
     def __init__(self, originals: Optional[OriginalImages] = None,
-                 shared_images: Optional[SharedImageDelivery] = None) -> None:
+                 shared_images: Optional[SharedImageDelivery] = None,
+                 inline_video_lock: Optional[asyncio.Lock] = None) -> None:
         self.shared_images = shared_images
+        self.inline_video_lock = inline_video_lock or asyncio.Lock()
         self.originals = originals
         self.page_tokens: dict[str, str] = {}
 
@@ -386,6 +397,74 @@ class MessageSender:
             return await asyncio.wait_for(request, timeout)
         return await request
 
+    async def _send_attachment(self, event, part: File, report: _Delivery):
+        """区分文件暂存与实际会话投递，只有未投递或被明确拒绝时可以换路径。"""
+        if report.transport == "仅 AstrBot" or not onebot_video.can_upload(event, part):
+            return await self._post(event, [part], [], report.timeout)
+
+        async def stage():
+            report.step("准备分块上传", "传输到协议端临时目录")
+            try:
+                return await asyncio.wait_for(
+                    onebot_video.stage_file(event, part.file_, report.step, report.timeout),
+                    report.timeout or None,
+                )
+            except Exception as exc:
+                report.step("分块暂存不可用", type(exc).__name__)
+                return ""
+
+        async def upload(source, label):
+            report.step("上传群文件" if event.get_group_id() else "上传私聊文件", label)
+            return await asyncio.wait_for(
+                onebot_video.upload_file(event, source, part.name), report.timeout or None,
+            )
+
+        sources = []
+        remote = ""
+        unreadable = False
+        if report.transport == "分块优先":
+            remote = await stage()
+            if remote:
+                sources.append((remote, "协议端暂存"))
+        if part.url:
+            sources.append((part.url, "媒体中转"))
+        sources.append((str(Path(part.file_).resolve()), "本地路径"))
+        while sources:
+            source, label = sources.pop(0)
+            try:
+                return await upload(source, label)
+            except Exception as exc:
+                if not self._explicitly_rejected(exc):
+                    raise
+                result = getattr(exc, "result", None)
+                code = result.get("retcode") if isinstance(result, dict) else None
+                why = "无法读取路径" if _path_error(exc) else "接口拒绝"
+                report.step("文件上传被拒", why + (f" · 返回码 {code}" if isinstance(code, int) else ""))
+                if label == "本地路径" and _path_error(exc):
+                    unreadable = True
+                    if report.transport == "自动":
+                        remote = await stage()
+                        if remote:
+                            sources.append((remote, "协议端暂存"))
+        if unreadable and not remote:
+            # 一次只让一个小视频占用整包编码内存。大文件仍由分块、共享目录或中转处理。
+            async with self.inline_video_lock:
+                try:
+                    encoded = await onebot_video.encode_small_file(part.file_)
+                except OSError:
+                    encoded = ""
+                if encoded:
+                    try:
+                        return await upload(encoded, "文件内容直传")
+                    except Exception as exc:
+                        if not self._explicitly_rejected(exc):
+                            raise
+                        report.step("文件内容直传被拒", type(exc).__name__)
+                    finally:
+                        del encoded
+        report.step("切换发送方式", "专用上传被拒，改用 AstrBot 文件组件")
+        return await self._post(event, [part], [], report.timeout)
+
     async def _send_video(self, event, video: Video, report: _Delivery) -> None:
         """单发与被拒后的补发共用策略。没有明确拒绝时绝不切换格式重试。"""
         attachment = report.attachments.get(id(video))
@@ -402,10 +481,16 @@ class MessageSender:
             kind, part = attempts.pop(0)
             report.step("发送视频", f"{kind} · {info.size_mb:.1f} MB" if info.size_mb else kind)
             try:
-                receipt = await self._post(event, [part], [], report.timeout)
+                if isinstance(part, File):
+                    receipt = await self._send_attachment(event, part, report)
+                else:
+                    receipt = await self._post(event, [part], [], report.timeout)
             except Exception as exc:
                 if self._explicitly_rejected(exc):
-                    if backup and _path_error(exc):
+                    if backup and _path_error(exc) and not (
+                        attempts and isinstance(attempts[0][1], File) and report.transport != "仅 AstrBot"
+                        and onebot_video.can_upload(event, attempts[0][1])
+                    ):
                         attempts = [("视频直连", Video.fromURL(backup))]
                         backup = ""
                     if attempts:
@@ -510,7 +595,11 @@ class MessageSender:
         if report.trace is not None:
             report.trace.send_issue = issue
             report.trace.send_advice = advice
-            if any(_path_error(error) for _, error in report.errors):
+            if report.transport == "仅 AstrBot" and any(
+                "视频" in kind and _path_error(error) for kind, error in report.errors
+            ):
+                report.trace.send_target = "message.media_display.onebot_video_transport"
+            elif any(_path_error(error) for _, error in report.errors):
                 report.trace.send_target = "media_relay.enable"
             elif event.get_platform_name() == "aiocqhttp" and any(
                 _unconfirmed(error) and "视频" in kind for kind, error in report.errors
@@ -576,6 +665,7 @@ class MessageSender:
         *,
         aggregation: "AggregationConfig",
         video_send_mode: str = "文件",
+        onebot_video_transport: str = "自动",
         image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL,
         quote_message_id: str = "",
         forward_video_limit_mb: float = Config.FORWARD_VIDEO_LIMIT_MB,
@@ -588,6 +678,7 @@ class MessageSender:
         report = _Delivery(
             trace=trace, timeout=onebot_video_timeout_seconds if onebot else 0,
             prefer_file=video_send_mode == "文件", retry=retry_book,
+            transport=onebot_video_transport if onebot else "自动",
         )
         for link in links:
             report.attachments.update(link.get("video_attachments", {}))
@@ -657,6 +748,7 @@ class MessageSender:
         """依次重发领取的文件，只对明确拒绝的项保留再次领取资格。"""
         report = _Delivery(
             trace=trace, prefer_file=cfg.message.media_display.video_send_mode == "文件",
+            transport=cfg.message.media_display.onebot_video_transport,
             timeout=cfg.download.onebot_video_timeout_seconds if event.get_platform_name() == "aiocqhttp" else 0,
         )
         if item.kind == "video":

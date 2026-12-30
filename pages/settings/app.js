@@ -510,6 +510,7 @@
     [fieldsPath]:"只显示作品实际提供的字段，AI 总结需另行启用。",
     "message.hot_comments.count":"0 关闭所有热评。各平台可单独调整。",
     "message.media_display.video_send_mode":"单发大视频或转发被拒后补发时，也使用这个格式。",
+    "message.media_display.onebot_video_transport":"默认优先上传群文件或私聊文件。跨容器无法共享路径时，可选分块优先。",
     "message.media_display.forward_video_limit_mb":"达到此大小时视频单发，正文和热评仍可合并。填 0 关闭拆分。",
     "message.media_display.audio_send_mode":"音频始终单独发送。",
     "message.media_display.interleave_images":"适用于支持图文混排的文章。",
@@ -525,7 +526,9 @@
     "permissions.admin_id":"管理员不受名单限制。",
     "bilibili_enhanced.use_cookie":"登录后可选择画质和管理员协助。",
     "translation.summary_categories":"选择类型后，会调用配置的模型。",
-    "parse_rate_limit.same_link.max_count":"0 关闭同一链接的限制。",
+    "parse_rate_limit.same_link.reuse_results":"同一作品解析一次。已完成就再发，处理中会提示稍候。",
+    "parse_rate_limit.same_link.window_seconds":"同时控制结果保留时长。填 0 关闭复用和同链接限制。",
+    "parse_rate_limit.same_link.max_count":"同一链接最多重新解析的次数，0 不限制。",
     "parse_rate_limit.same_user.max_count":"0 关闭同一用户的限制。",
     "proxy.address":"留空使用直连。",
   };
@@ -559,6 +562,10 @@
         <small class="note">合并转发适用于 OneBot v11，其他适配器逐条发送。音频和大文件单发。</small>`;
     }
     const help = path==="message.hot_comments" ? `<div class="note">${action("parsers","按平台设置热评")}</div>` :
+      path==="parse_rate_limit.same_link" ? `<div class="reuse-box">
+        <div class="reuse-presets">${[[600,"10 分钟"],[1800,"30 分钟"],[3600,"1 小时"],[21600,"6 小时"],[86400,"1 天"]].map(([seconds,name])=>
+          `<button type="button" data-retention="${seconds}">${name}</button>`).join("")}</div>
+        <small id="reuseExample"></small></div>` :
       path==="message.media_display" ? '<div id="videoRules" class="video-rules"></div>' :
       path==="message.retry" ? '<p class="note">由原请求人或管理员在同一会话引用失败提示补发。回执不明时请先核对聊天记录。重载插件会清空补发记录。</p>' :
       path==="admin" ? `<div class="debug-sample"><strong>调试消息示例</strong><p>【媒体解析中枢】#a13f02 开始</p>
@@ -578,6 +585,18 @@
     }
     if ($("noMedia")) $("noMedia").hidden = visibleField("message.media_display");
     if ($("noText")) $("noText").hidden = visibleField("message.text_metadata");
+    if ($("reuseExample")) {
+      const {window_seconds:seconds,reuse_results:reuse,max_count:max}=draft.parse_rate_limit.same_link;
+      const span=seconds%86400===0 ? seconds/86400+" 天" : seconds%3600===0 ? seconds/3600+" 小时" :
+        seconds%60===0 ? seconds/60+" 分钟" : seconds+" 秒";
+      $("reuseExample").textContent=seconds>0 && reuse ?
+        `准备好后保留 ${span}。再次分享直接发送正文、评论和可用媒体，重复发送不延长保留时间。` :
+        seconds>0 && max>0 ? `不复用结果。${span}内同一链接最多解析 ${max} 次。` :
+          "关闭结果复用与同链接限频。正在解析的作品仍会提示稍候。";
+      for (const option of document.querySelectorAll("[data-retention]")) {
+        option.setAttribute("aria-pressed",Number(option.dataset.retention)===seconds);
+      }
+    }
     if ($("videoRules")) {
       const mb = (value,op) => value>0 ? op+value+" MB" : "已关闭";
       $("videoRules").innerHTML = '<strong>视频大小如何影响发送</strong>' + [
@@ -916,7 +935,7 @@
         const label=entry.platforms.map(nameOf).join("、") || "未识别平台";
         const date=new Date(entry.time).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
         return `<details data-entry="${escape(entry.id)}" ${expandedRecords.has(entry.id)?"open":""}>
-          <summary><div><strong>${escape(label)}</strong><small>${entry.source==="test"?"面板测试":"会话"} · ${escape(date)} · ${escape(duration(entry.ms))} · #${escape(entry.id.slice(0,6))}</small>
+          <summary><div><strong>${escape(label)}</strong>${entry.steps.some(step=>step.phase==="复用已解析结果")?'<span class="reuse-flag">缓存复用</span>':""}<small>${entry.source==="test"?"面板测试":"会话"} · ${escape(date)} · ${escape(duration(entry.ms))} · #${escape(entry.id.slice(0,6))}</small>
             <div>${escape(entry.summary)}</div></div><span class="pill ${entry.status==="skip"?"info":escape(entry.status)}">${labelFor[entry.status]}</span>${icon("down",16)}</summary>
             ${recordDetails(entry)}</details>`;
       }).join("") || empty;
@@ -1204,6 +1223,11 @@
     if (!target || pending) return;
     const data=target.dataset, id=target.id;
     if (data.nav) return switchSection(data.nav);
+    if (data.retention) {
+      const field=$("parse_rate_limit.same_link.window_seconds");
+      field.value=data.retention;
+      return readControl(field);
+    }
     if (data.jump) {
       if ($("sheet").open) closeSheet();
       return jumpTo(data.jump);

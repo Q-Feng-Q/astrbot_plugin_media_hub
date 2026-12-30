@@ -767,6 +767,14 @@
                         "hint": "单发和转发被明确拒绝后的补发优先使用此格式。没有本地文件时发送可播放视频。超时或回执不明时不重复发送。",
                         "default": "文件"
                     },
+                    "onebot_video_transport": {
+                        "description": "OneBot 视频文件传输",
+                        "type": "string",
+                        "options": ["自动", "分块优先", "仅 AstrBot"],
+                        "condition": {"video_cover_only": false},
+                        "hint": "自动优先走群文件或私聊文件接口。路径不可读时尝试 NapCat 分块上传。分块不可用时，24 MiB 以内的视频可直接传输文件内容。跨容器未共享目录时可选分块优先。仅 AstrBot 沿用宿主文件组件。只影响单发和补发视频文件，超时不重复发送。",
+                        "default": "自动"
+                    },
                     "forward_video_limit_mb": {
                         "description": "合并转发中视频单发阈值（MB）",
                         "type": "float",
@@ -1917,26 +1925,33 @@
         }
     },
     "parse_rate_limit": {
-        "description": "解析频率限制",
+        "description": "结果复用与频率限制",
         "type": "object",
-        "hint": "同链接和同用户分别计数；次数或时间窗为 0 即关闭对应限制。",
+        "hint": "默认复用一小时内已完成的作品。重复请求不会重新解析、下载或调用模型。同用户限制只对新解析计数。",
         "items": {
             "same_link": {
-                "description": "同链接限制",
+                "description": "同一作品",
                 "type": "object",
-                "hint": "链接会先清洗为标准链接，过滤分享者、来源和追踪参数后再计数。",
+                "hint": "解析中会回复「已在解析，请稍后。」完成后优先发送缓存。失效或缺失的文件会重新获取。不同分 P 各自保存。缓存目录不可写时会重新解析。",
                 "items": {
+                    "reuse_results": {
+                        "description": "直接复用已解析的结果",
+                        "type": "bool",
+                        "default": true,
+                        "hint": "开启后，时间窗内只解析一次，后续直接发送已缓存内容。关闭后按最多解析次数控制。不会复用解析失败的结果。"
+                    },
                     "max_count": {
                         "description": "最多解析次数",
                         "type": "int",
-                        "hint": "同一标准链接在时间窗内最多解析的次数；0 = 不限制",
+                        "condition": {"reuse_results": false},
+                        "hint": "关闭结果复用后，同一标准链接在时间窗内最多重新解析的次数，0 表示不限制。",
                         "default": 0,
                         "min": 0
                     },
                     "window_seconds": {
-                        "description": "时间窗秒数",
+                        "description": "同链接时间窗（秒）",
                         "type": "int",
-                        "hint": "必须大于 0；填 0 会关闭此限制。只统计该秒数内的记录，也用于自动裁剪持久化记录。",
+                        "hint": "也是解析结果的保留时长。3600 秒为 1 小时，重复发送不延长时间。填 0 关闭复用和同链接限制。",
                         "default": 3600,
                         "min": 0
                     }

@@ -114,6 +114,23 @@ class PanelUiTests(unittest.TestCase):
         self.assertTrue(self.find("#runTest").is_enabled())
         self.assertEqual(self.page.evaluate("requests[1]"), {"config": {}, "revision": "second", "reload_only": True})
 
+    def test_reuse_timing_and_file_transport(self):
+        self.nav("trigger")
+        self.find('[data-group="parse_rate_limit"] > summary').click()
+        limit = self.find('[data-key="parse_rate_limit.same_link.max_count"]')
+        self.assertFalse(limit.is_visible())
+        self.assertIn("1 小时", self.find("#reuseExample").inner_text())
+        self.find('[data-retention="1800"]').click()
+        self.assertEqual(self.find('[data-key="parse_rate_limit.same_link.window_seconds"]').input_value(), "1800")
+        self.assertIn("30 分钟", self.find("#reuseExample").inner_text())
+        self.find('[data-key="parse_rate_limit.same_link.reuse_results"]').click()
+        self.assertTrue(limit.is_visible())
+        self.nav("message")
+        transfer = self.find('[data-key="message.media_display.onebot_video_transport"]')
+        self.assertEqual(transfer.input_value(), "自动")
+        transfer.select_option("分块优先")
+        self.assertEqual(transfer.input_value(), "分块优先")
+
     def test_live_filters_expansion_and_hidden_tab(self):
         self.nav("test")
         self.find(".chat-active").wait_for()

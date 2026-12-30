@@ -147,6 +147,8 @@ astrbot_plugin_media_hub/
     │   ├── text_renderer.py         # 文本元数据 PNG 渲染
     │   ├── readme_renderer.py       # README 网页正文截图与分片
     │   ├── sender.py                # 聚合/独立/文件发送
+    │   ├── onebot_video.py          # 群文件、私聊文件和分块暂存
+    │   ├── render_cache.py          # 记录与恢复已渲染卡片的页面及排列
     │   └── archive_builder.py       # 解析结果 ZIP 归档
     ├── translation/
     │   ├── manager.py               # 元数据翻译与严格 JSON 结果回填
@@ -156,6 +158,7 @@ astrbot_plugin_media_hub/
     │   ├── file_cleaner.py          # 文件与空父目录清理
     │   ├── cache_marker.py          # .astrbot_media_parser 标记与安全清理
     │   ├── file_token.py            # AstrBot file_token_service 集成
+    │   ├── result_cache.py          # 作品占位、别名、结果文件与过期时间
     │   └── parse_record.py          # 解析频率限制与持久化记录
     └── interaction/
         ├── base.py                  # AdminAssistManager 基类
@@ -289,7 +292,7 @@ cache/runtime_manager/bilibili/cookie.json
 - `MessageConfig`：消息输出域，由 `OpeningMessageConfig`、`ReactionMessageConfig`、`AggregationConfig`、`ArchiveConfig`、`MediaDisplayConfig`、`TextMetadataConfig` 和 `HotCommentConfig` 组成。
 - `PermissionConfig`：管理员、白名单、黑名单，提供 `check()`。
 - `DownloadConfig`：大小与视频时长限制、缓存目录、缓存可用性、下载并发。
-- `ParseRateLimitConfig`：同链接/同用户解析频率限制、时间窗和持久化记录文件。
+- `ParseRateLimitConfig` 管理同一作品的结果复用、时间窗、同链接和同用户的解析次数以及记录文件。
 - `ProxyConfig`：全局代理、小黑盒、TikTok、YouTube、Steam、Twitter/X、Pixiv、GitHub 代理开关。
 - `BilibiliEnhancedConfig`：Cookie、最高画质、运行时文件、管理员协助登录与主动更新指令。
 - `WechatConfig`：视频号短链换取播放令牌所需的腾讯元宝 Cookie。
@@ -430,7 +433,19 @@ video_count + image_count ..                  音频
 
 ### 2.6 存储与清理 `core/storage/`
 
-当前实现使用 `cache_marker.py` 管理媒体缓存目录标记，没有持久化的 `CacheRegistry` 文件。解析频率记录由 `parse_record.py` 以 JSON 写入 `cache/runtime_manager/parse_records/records.json`，并按启用限制中的最大时间窗裁剪旧记录。
+权限和平台检查通过后，`ResultCache.begin()` 按内容配置、用途和作品标识占位。启用模型功能时再按会话区分。已占用的作品提示稍候。每组发送完毕立即释放占位，取消和异常也会释放。短链展开后补查正式地址。B 站视频保留分 P，小红书使用笔记 ID。
+
+`parse_rate_limit.same_link.reuse_results` 默认开启，复用时长取 `window_seconds`，默认 3600 秒。每个完整结果在缓存根目录的 `result_<uuid>` 中保存索引、可展示元数据和本地媒体。文件优先使用硬链接，不支持时复制。索引保存散列后的键，媒体地址、下载请求头、解密密钥、文件令牌和旧消息引用不进入缓存。重发时重新生成引用和文件令牌。缺失或大小、修改时间不匹配的文件按未命中处理。
+
+首次保存时间决定逻辑过期点，重复发送只为协议端最后一次读取保留必要的文件保护期。重载时按照新时间窗校正尚未过期的结果。清理任务等待在途作品结束，管理员清理同时清空内存索引。
+
+启用复用时同链接次数由作品占位与结果缓存控制，未命中才参与同用户次数检查。关闭复用后保留原同链接次数策略。解析频率记录由 `parse_record.py` 以 JSON 写入 `cache/runtime_manager/parse_records/records.json`，并按启用限制中的最大时间窗裁剪旧记录。
+
+OneBot 独立视频附件优先走 `upload_group_file` 或 `upload_private_file`。分块暂存使用 `upload_file_stream`，逐块确认，核对合并后大小与 SHA-256，再使用协议端路径上传。暂存操作不会向会话发消息。已提交的文件只有收到明确拒绝后才切换发送方式，网络超时不自动重复投递。其他适配器沿用 AstrBot 组件。
+
+当本地路径明确不可读且未能取得分块暂存路径时，24 MiB 以内的视频可通过支持 `base64://` 的文件接口直接传送内容。编码在工作线程完成，整个插件同时只保留一个直传请求，较大的视频跳过此步骤。
+
+媒体目录由 `cache_marker.py` 管理。
 
 - `stamp_subdir(directory)` 在媒体缓存子目录中写 `.astrbot_media_parser`。
 - `cleanup_marked_in(root_dir)` 只删除缓存根目录的直接子目录中带标记的条目，不删除根目录，不触碰未标记目录。

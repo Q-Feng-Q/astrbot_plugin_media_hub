@@ -159,13 +159,18 @@ class ParseTrace(Activity):
             (item.get(f"{kind}_modes") or []).count("skip")
             for item in items for kind in ("video", "image", "audio")
         )
+        reused = sum(bool(item.get("_cache_hit")) for item in items)
         if errors == len(items):
             status = [f"解析失败 {errors}/{len(items)}"]
         elif failed_sends:
             state = "部分内容已发送" if self.has_delivery else "仅发送提示"
             status = [f"已解析 {len(items) - errors}/{len(items)}，{state}"]
+        elif reused == len(items):
+            status = [f"复用已解析结果 {reused}/{len(items)}"]
         else:
             status = [f"解析成功 {len(items) - errors}/{len(items)}"]
+            if reused:
+                status.append(f"其中复用 {reused} 条")
         if limited:
             status.append(f"媒体受限或不可用 {limited} 条")
         if skipped:

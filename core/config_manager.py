@@ -361,6 +361,7 @@ class RetryConfig:
 class MediaDisplayConfig:
     video_cover_only: bool = False
     video_send_mode: str = "文件"
+    onebot_video_transport: str = "自动"
     forward_video_limit_mb: float = Config.FORWARD_VIDEO_LIMIT_MB
     audio_send_mode: str = "文件"
     image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL
@@ -519,6 +520,7 @@ class ParseRateLimitRuleConfig:
 
 @dataclass
 class ParseRateLimitConfig:
+    reuse_results: bool = True
     same_link: ParseRateLimitRuleConfig = field(
         default_factory=ParseRateLimitRuleConfig
     )
@@ -842,6 +844,10 @@ class ConfigManager:
                     else Config.IMAGE_SEND_MODE_ORIGINAL
                 ),
                 video_send_mode="视频" if media_display.get("video_send_mode") == "视频" else "文件",
+                onebot_video_transport=(
+                    media_display.get("onebot_video_transport")
+                    if media_display.get("onebot_video_transport") in ("分块优先", "仅 AstrBot") else "自动"
+                ),
                 forward_video_limit_mb=self._parse_non_negative_float(
                     media_display.get("forward_video_limit_mb"), Config.FORWARD_VIDEO_LIMIT_MB
                 ),
@@ -1124,6 +1130,10 @@ class ConfigManager:
         # --- parse_rate_limit ---
         rate_limit_raw = self._as_dict(config.get("parse_rate_limit"))
         self.parse_rate_limit = ParseRateLimitConfig(
+            reuse_results=self._parse_bool(
+                self._as_dict(rate_limit_raw.get("same_link")).get("reuse_results", True),
+                True, "parse_rate_limit.same_link.reuse_results",
+            ),
             same_link=self._parse_rate_limit_rule(rate_limit_raw.get("same_link", {})),
             same_user=self._parse_rate_limit_rule(rate_limit_raw.get("same_user", {})),
             record_file=os.path.join(
