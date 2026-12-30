@@ -717,6 +717,33 @@
                     }
                 }
             },
+            "retry": {
+                "description": "失败后补发",
+                "type": "object",
+                "hint": "仅缓存协议端明确拒绝的视频和图片。原请求人或管理员可在同一会话引用失败提示，按类型补发。已送达、超时或回执不明的内容不重发。插件重载后编号失效。",
+                "items": {
+                    "minutes": {
+                        "description": "允许补发的时间（分钟）",
+                        "type": "int",
+                        "default": 5,
+                        "min": 0,
+                        "max": 30,
+                        "hint": "默认 5 分钟，最多 30 分钟。填 0 关闭。需要可写的本地缓存。"
+                    },
+                    "video": {
+                        "description": "引用补发视频的关键词",
+                        "type": "string",
+                        "default": "补发视频",
+                        "hint": "仅补发该结果未发出的视频。留空关闭。"
+                    },
+                    "image": {
+                        "description": "引用补发图片的关键词",
+                        "type": "string",
+                        "default": "补发图片",
+                        "hint": "仅补发该结果未发出的图片。留空关闭。"
+                    }
+                }
+            },
             "media_display": {
                 "description": "富媒体展示",
                 "type": "object",

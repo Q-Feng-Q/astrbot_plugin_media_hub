@@ -13,6 +13,7 @@ from ..downloader.utils import strip_media_prefixes
 from ..message_text import split_message_text
 from ..metadata_state import largest_size_limited_video_mb, refresh_media_state
 from ..metadata_visibility import display_url, text_metadata_field_enabled
+from ..media_policy import exceeds_limit
 from ..translation.repository_summary import format_repository_summary
 from ..types import BuildAllNodesResult, LinkBuildMeta, MediaMetadata, VideoDelivery
 
@@ -938,12 +939,7 @@ def build_all_nodes(
 
         max_video_size = metadata.get("largest_video_size_mb")
         exceeds_max_size = metadata.get("exceeds_max_size", False)
-        is_large_media = bool(
-            large_video_threshold_mb > 0
-            and max_video_size is not None
-            and max_video_size > large_video_threshold_mb
-            and not exceeds_max_size
-        )
+        is_large_media = exceeds_limit(max_video_size, large_video_threshold_mb) and not exceeds_max_size
 
         logger.debug(
             f"节点构建完成[{idx}]: {url}, 节点数量: {len(link_nodes)}, "
@@ -995,6 +991,12 @@ def build_all_nodes(
                     preserve_order=bool(inline_images),
                     inline_images=inline_images,
                     image_nodes=image_nodes,
+                    image_files={
+                        id(node): str(link_file_paths[video_count + number])
+                        for number, node in image_nodes.items()
+                        if video_count + number < len(link_file_paths)
+                        and link_file_paths[video_count + number]
+                    },
                     separate_gallery_ids=set(),
                     base_nodes=base_nodes,
                     comment_nodes=comment_nodes,

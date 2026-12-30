@@ -348,6 +348,16 @@ class ArchiveConfig:
 
 
 @dataclass
+class RetryConfig:
+    minutes: int = 5
+    video: str = "补发视频"
+    image: str = "补发图片"
+
+    def command(self, kind: str) -> str:
+        return self.video if kind == "video" else self.image
+
+
+@dataclass
 class MediaDisplayConfig:
     video_cover_only: bool = False
     video_send_mode: str = "文件"
@@ -432,6 +442,7 @@ class MessageConfig:
     reaction: ReactionMessageConfig = field(default_factory=ReactionMessageConfig)
     aggregation: AggregationConfig = field(default_factory=AggregationConfig)
     archive: ArchiveConfig = field(default_factory=ArchiveConfig)
+    retry: RetryConfig = field(default_factory=RetryConfig)
     media_display: MediaDisplayConfig = field(default_factory=MediaDisplayConfig)
     text_metadata: TextMetadataConfig = field(default_factory=TextMetadataConfig)
     hot_comments: HotCommentConfig = field(default_factory=HotCommentConfig)
@@ -722,6 +733,7 @@ class ConfigManager:
         reaction = self._as_dict(message_raw.get("reaction"))
         aggregation = self._as_dict(message_raw.get("packing"))
         archive = self._as_dict(message_raw.get("archive"))
+        retry = self._as_dict(message_raw.get("retry"))
         text_metadata = self._as_dict(message_raw.get("text_metadata"))
         media_display = self._as_dict(message_raw.get("media_display"))
         hot_comments = self._as_dict(message_raw.get("hot_comments"))
@@ -740,6 +752,11 @@ class ConfigManager:
             for key in HotCommentConfig.__dataclass_fields__ if key != "count"
         }
         self.message = MessageConfig(
+            retry=RetryConfig(
+                minutes=min(30, self._parse_non_negative_int(retry.get("minutes", 5), 5)),
+                video=str(retry.get("video", "补发视频") or "").strip(),
+                image=str(retry.get("image", "补发图片") or "").strip(),
+            ),
             reaction=ReactionMessageConfig(
                 enabled=self._parse_bool(
                     reaction.get("enable", False),
@@ -1275,10 +1292,19 @@ class ConfigManager:
             (self.message.archive, "command", "引用链接归档命令"),
             (self.message.text_metadata, "original_keyword", "引用取原图关键词"),
             (self.message.text_metadata, "link_keyword", "引用取链接关键词"),
+            (self.message.retry, "video", "补发视频关键词"),
+            (self.message.retry, "image", "补发图片关键词"),
         ):
             value = getattr(owner, field_name)
             if not value:
                 continue
+            if owner is self.message.retry:
+                if not self.message.retry.minutes:
+                    continue
+                if value in self.trigger.keywords:
+                    logger.warning(f"{label}与触发关键词冲突，本次禁用{label}")
+                    setattr(owner, field_name, "")
+                    continue
             conflict = "B站主动更新 Cookie 指令" if value.casefold() == login.casefold() else reserved.get(value)
             if conflict:
                 logger.warning(f"{label}与{conflict}冲突，本次禁用{label}")

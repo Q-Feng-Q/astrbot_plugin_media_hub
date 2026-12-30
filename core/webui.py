@@ -99,6 +99,29 @@ def _merge_submitted(schema: dict, submitted: Any, current: dict) -> dict:
     return merged
 
 
+def _validate_retry_commands(config: dict) -> None:
+    """避免补发指令覆盖已有操作。留空和关闭的指令不占用关键词。"""
+    message = config["message"]
+    retry, meta = message["retry"], message["text_metadata"]
+    if not retry["minutes"]:
+        return
+    reserved = {
+        config["admin"]["clean_cache_keyword"].strip() or "清理媒体",
+        message["archive"]["command"].strip(), meta["original_keyword"].strip(),
+        meta["link_keyword"].strip(), *(s.strip() for s in config["trigger"]["keywords"]),
+    }
+    bili = config["bilibili_enhanced"]
+    assist = bili["admin_assist"]
+    login = assist["command"].strip().casefold() if bili["use_cookie"] and assist["enable"] else ""
+    for name in ("video", "image"):
+        value = retry[name].strip()
+        if not value:
+            continue
+        if value in reserved or value.casefold() == login:
+            raise ValueError("补发关键词与其他指令重复，请更换或留空关闭")
+        reserved.add(value)
+
+
 def _provider_ids(context) -> list[str]:
     ids = []
     try:
@@ -182,7 +205,11 @@ def register_webui(plugin) -> None:
 
     lock = asyncio.Lock()
     revision = uuid.uuid4().hex
+    active_revision = revision
     schema = _load_schema()
+
+    def pending_reload():
+        return error_response("新配置已保存，重载成功后才能使用新设置进行测试或检查", status_code=409)
 
     async def get_settings():
         async with lock:
@@ -191,38 +218,49 @@ def register_webui(plugin) -> None:
                 "config": _copy_visible_config(schema, plugin.config),
                 "providers": _provider_ids(plugin.context),
                 "revision": revision,
+                "reload_required": revision != active_revision,
                 "debug": plugin.panel.debug_status(),
             })
 
     async def save_settings():
-        nonlocal revision
+        nonlocal revision, active_revision
         payload = await read_json()
         if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict):
             return error_response("请求格式无效", status_code=400)
         async with lock:
             if payload.get("revision") != revision:
                 return error_response("配置已变更，请重新读取后再保存", status_code=409)
+            reload_only = payload.get("reload_only", False)
+            if type(reload_only) is not bool or (reload_only and payload["config"]):
+                return error_response("重载时不接受配置改动", status_code=400)
             try:
                 merged = _merge_submitted(schema, payload["config"], dict(plugin.config))
+                if any(k in payload["config"] for k in ("message", "trigger", "admin", "bilibili_enhanced")):
+                    _validate_retry_commands(_copy_visible_config(schema, merged))
             except ValueError as exc:
                 return error_response(str(exc), status_code=400)
-            if merged == dict(plugin.config):
+            if merged == dict(plugin.config) and revision == active_revision:
                 return json_response({"ok": True, "unchanged": True})
-            try:
-                await _save(plugin.config, merged)
-            except Exception as exc:
-                logger.error(f"面板配置写入失败（{type(exc).__name__}）")
-                return error_response("配置写入失败，请检查 AstrBot 日志", status_code=500)
-            revision = uuid.uuid4().hex
+            if merged != dict(plugin.config):
+                try:
+                    await _save(plugin.config, merged)
+                except Exception as exc:
+                    logger.error(f"面板配置写入失败（{type(exc).__name__}）")
+                    return error_response("配置写入失败，请检查 AstrBot 日志", status_code=500)
+                revision = uuid.uuid4().hex
             try:
                 reloaded = await _reload_plugin(plugin.context)
             except Exception as exc:
                 logger.warning(f"已保存配置，重载媒体解析中枢失败（{type(exc).__name__}）")
                 reloaded = False
-            return json_response({"ok": True, "reloaded": reloaded})
+            if reloaded:
+                active_revision = revision
+            return json_response({"ok": True, "reloaded": reloaded, "revision": revision})
 
     async def activity():
-        return json_response(plugin.panel.snapshot())
+        return json_response({
+            **plugin.panel.snapshot(), "revision": revision, "reload_required": revision != active_revision,
+        })
 
     async def test_link():
         payload = await read_json()
@@ -234,6 +272,8 @@ def register_webui(plugin) -> None:
             return error_response("请提供 1 至 4096 字的分享内容和有效的试下载选项", status_code=400)
         if payload.get("revision") != revision:
             return error_response("配置已变更，请重新读取后再测试", status_code=409)
+        if revision != active_revision or lock.locked():
+            return pending_reload()
         try:
             job = plugin.panel.start(text, download)
         except RuntimeError as exc:
@@ -250,6 +290,8 @@ def register_webui(plugin) -> None:
             return error_response(str(exc), status_code=409)
 
     async def check_environment():
+        if revision != active_revision or lock.locked():
+            return pending_reload()
         if plugin.panel.check_lock.locked():
             return error_response("已有环境检查正在进行", status_code=409)
         try:

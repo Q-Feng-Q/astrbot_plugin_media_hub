@@ -1,6 +1,7 @@
 """一次接收事件的调试记录。只记录阶段和数量，不把用户消息写入标记。"""
 
 import asyncio
+import copy
 import re
 import time
 import uuid
@@ -64,10 +65,15 @@ class Activity:
 
 
 class ParseTrace(Activity):
-    def __init__(self, event, admin, history=None):
+    def __init__(self, event, admin, history=None, live=None):
         super().__init__("chat")
         self.event = event
         self.history = history
+        self.live = live
+        self.group = ""
+        self.image_issue = ""
+        self.has_delivery = False
+        self.skipped_images = 0
         self.enabled = admin.debug_active
         self.chat = self.enabled and admin.debug_chat
         self.interested = False
@@ -92,9 +98,47 @@ class ParseTrace(Activity):
 
     def step(self, phase: str, detail: str = "") -> None:
         self.phase = phase
+        self.publish()
+        if self.group:
+            detail = f"{self.group} · {detail}" if detail else self.group
+        if len(self.steps) >= 80:
+            # 大批量消息仍保留最初识别信息和最近的排查步骤。
+            del self.steps[4]
         super().step(phase, detail)
         if self.enabled:
             logger.info(f"{self.tag} {phase}" + (f" · {detail}" if detail else ""))
+
+    def publish(self) -> None:
+        """仅轮到发送的组占用当前进度，避免并发下载覆盖正在发送的步骤。"""
+        if self.live is not None and (self.interested or self.platforms):
+            self.live[self.id] = {
+                "id": self.id, "platforms": self.platforms, "phase": self.phase, "group": self.group,
+                "start": self.start, "phase_start": time.monotonic(),
+            }
+
+    def batch(self, index: int, total: int, platforms: list[str]) -> "ParseTrace":
+        """各组独立记录发送结果，共用一个请求编号、时间线和一对会话标记。"""
+        part = copy.copy(self)
+        part.live = None
+        part.group = f"第 {index}/{total} 组"
+        part.platforms = platforms
+        return part
+
+    def combine(self, parts: list["ParseTrace"]) -> None:
+        parts = [part for part in parts if part.status != "duplicate"]
+        if not parts:
+            return
+        if len(parts) == 1:
+            self.status, self.target, self.outcome = parts[0].status, parts[0].target, parts[0].outcome
+            return
+        issues = [p for p in parts if p.status != "success"]
+        if not issues:
+            self.status, self.target = "success", ""
+            self.outcome = f"已发送全部 {len(parts)} 组结果"
+            return
+        first = next((p for p in issues if p.status == "error"), issues[0])
+        self.status, self.target = first.status, first.target
+        self.outcome = f"{len(parts)} 组中 {len(issues)} 组需检查，{first.group} · {first.outcome}"
 
     def media_status(self, items: list) -> None:
         stats = []
@@ -118,7 +162,8 @@ class ParseTrace(Activity):
         if errors == len(items):
             status = [f"解析失败 {errors}/{len(items)}"]
         elif failed_sends:
-            status = [f"已解析 {len(items) - errors}/{len(items)}，部分内容已发送"]
+            state = "部分内容已发送" if self.has_delivery else "仅发送提示"
+            status = [f"已解析 {len(items) - errors}/{len(items)}，{state}"]
         else:
             status = [f"解析成功 {len(items) - errors}/{len(items)}"]
         if limited:
@@ -126,7 +171,9 @@ class ParseTrace(Activity):
         if skipped:
             status.append(f"跳过媒体 {skipped} 项")
         if failed_sends:
-            status.append(self.send_issue or f"发送失败 {failed_sends} 项")
+            status.extend(value for value in (self.send_issue, self.image_issue) if value)
+            if not self.send_issue and not self.image_issue:
+                status.append(f"发送失败 {failed_sends} 项")
         else:
             status.append("已发送失败提示" if errors == len(items) else "已发送结果")
         self.outcome = "，".join(status)
@@ -136,6 +183,9 @@ class ParseTrace(Activity):
             self.status = "error" if errors == len(items) or failed_sends else "warning"
             if failed_sends:
                 advice, self.target = self.send_advice or "请确认协议端支持当前发送格式", self.send_target
+                if self.skipped_images and not self.send_issue:
+                    self.status = "warning" if self.has_delivery and errors != len(items) else "error"
+                    advice, self.target = "检查缓存是否可读、图片大小和中转设置", "download.cache_dir"
             elif errors:
                 item = next(item for item in items if item.get("error"))
                 advice, self.target = failure_advice(item["error"], item.get("parser_name", ""))
@@ -164,6 +214,8 @@ class ParseTrace(Activity):
             await self._send_marker("开始")
 
     async def __aexit__(self, exc_type, exc, tb):
+        if self.live is not None:
+            self.live.pop(self.id, None)
         cancelled = isinstance(exc, asyncio.CancelledError)
         if cancelled:
             self.outcome = f"{self.phase}时取消"

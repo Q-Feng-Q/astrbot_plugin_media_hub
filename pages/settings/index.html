@@ -16,7 +16,7 @@
   <aside id="sidebar" aria-label="设置导航">
     <div class="brand">
       <img src="./logo.svg" width="40" height="40" alt="">
-      <div><strong>媒体解析中枢</strong><small>AstrBot · v1.20.1</small></div>
+      <div><strong>媒体解析中枢</strong><small>AstrBot · v1.21.0</small></div>
       <button type="button" id="closeMenu" class="icon-button mobile" aria-label="关闭菜单" data-icon="close"></button>
     </div>
     <div class="global-search">
@@ -44,6 +44,10 @@
     </header>
     <section class="workspace">
       <div id="notice" role="alert" hidden></div>
+      <div id="reloadNeeded" class="notice warning" role="status" hidden>
+        <span id="reloadText"></span>
+        <button id="applyReload" class="button" type="button">重新加载插件</button>
+      </div>
       <div id="layout">
       <div id="view" aria-busy="true">
         <div class="loading"><i></i>正在读取配置…</div>

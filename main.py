@@ -20,6 +20,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.star.filter.event_message_type import EventMessageType
 
 from .core.parser import ParserManager
+from .core.parser.batches import delivery_groups, unique_results
 from .core.parser.message import has_share_card, message_with_cards
 from .core.downloader import DownloadManager
 from .core.storage import (
@@ -32,6 +33,7 @@ from .core.storage import (
     register_files_with_token_service,
 )
 from .core.storage.original_images import OriginalImages
+from .core.storage.retry import RetryBook
 from .core.constants import Config
 from .core.metadata_visibility import text_metadata_field_enabled
 from .core.parser.platform.steam import fetch_developer_profile
@@ -73,7 +75,7 @@ if _plugin_directory.parent.name in {"plugins", "reserved_plugins"}:
     "astrbot_plugin_media_hub",
     "Q-Feng-Q",
     "聚合解析平台分享内容，发送视频、音频、图片与文本",
-    "1.20.1",
+    "1.21.0",
 )
 class VideoParserPlugin(Star):
     def __init__(self, context: Context, config: dict):
@@ -114,6 +116,7 @@ class VideoParserPlugin(Star):
 
         shared_dir = cfg.download.shared_image_dir
         self.message_sender = MessageSender(shared_images=SharedImageDelivery(shared_dir) if shared_dir else None)
+        self.retries = RetryBook(cfg.download.cache_dir, cfg.message.retry, cfg.permission.admin_id)
         self._cleanup_tasks: set[asyncio.Task] = set()
         self._reaction_tasks: set[asyncio.Task] = set()
         self._expired_cleanup_task: Optional[asyncio.Task] = None
@@ -161,6 +164,7 @@ class VideoParserPlugin(Star):
             )
 
     async def terminate(self) -> None:
+        self.retries.tickets.clear()
         await self.panel.close()
         reaction_tasks = list(self._reaction_tasks)
         for task in reaction_tasks:
@@ -272,6 +276,7 @@ class VideoParserPlugin(Star):
     async def _expired_cache_cleanup_loop(self) -> None:
         try:
             while True:
+                self.retries.prune()
                 async with self._cache_cleanup_lock:
                     if self._active_media_flows == 0:
                         await self._run_blocking_to_completion(
@@ -923,6 +928,7 @@ class VideoParserPlugin(Star):
         translation_task,
         translation_metadata_list,
         trace: ParseTrace,
+        turn: Optional[asyncio.Event] = None,
         card_title_matched: bool = False,
     ) -> None:
         """下载、构建和发送结果，并统一管理任务及文件生命周期。"""
@@ -1009,6 +1015,8 @@ class VideoParserPlugin(Star):
             else:
                 trace.step("仅文本输出，跳过下载")
 
+            if turn is not None:
+                await turn.wait()
             trace.media_status(processed_metadata_list)
 
             if cfg.translation.summary_categories - {"repository"}:
@@ -1121,13 +1129,15 @@ class VideoParserPlugin(Star):
                 forward_video_limit_mb=cfg.message.media_display.forward_video_limit_mb,
                 onebot_video_timeout_seconds=cfg.download.onebot_video_timeout_seconds,
                 trace=trace,
+                retry_book=self.retries if cfg.message.retry.minutes else None,
             )
             trace.delivery_status(processed_metadata_list, failed_sends)
         except MessageDeliveryError as exc:
             trace.status, trace.target = "error", trace.send_target
-            trace.outcome = str(exc)
+            trace.outcome = str(exc).partition("\n")[0]
             try:
-                await asyncio.wait_for(event.send(event.plain_result(f"未能确认解析结果送达。{exc}。")), 10)
+                detail = str(exc).rstrip("。")
+                await asyncio.wait_for(event.send(event.plain_result(f"未能确认解析结果送达。{detail}。")), 10)
             except Exception as notify_error:
                 self.logger.warning(f"发送失败提示失败（{type(notify_error).__name__}）")
         except ArchiveSizeLimitError as exc:
@@ -1139,6 +1149,8 @@ class VideoParserPlugin(Star):
             except Exception as notify_error:
                 self.logger.warning(f"发送归档超限提示失败: {notify_error}")
         except Exception as exc:
+            if turn is not None:
+                await turn.wait()
             self.logger.exception(f"处理或发送解析结果失败: {exc}")
             try:
                 await event.send(
@@ -1254,6 +1266,74 @@ class VideoParserPlugin(Star):
         finally:
             self._active_media_flows -= 1
 
+    async def _retry_quoted_media(self, event, reply, kind: str, trace: ParseTrace) -> None:
+        """领取属于原会话的明确拒绝项，不再解析分享链接。"""
+        trace.consider("", force=True)
+        await trace.begin_output(force=True)
+        label = "视频" if kind == "video" else "图片"
+        trace.step("检查补发记录", label)
+        cfg = self.config_manager
+        quoted = reply.message_str or getattr(reply, "text", "") or "\n".join(
+            node.text for node in reply.chain or [] if isinstance(node, Plain)
+        )
+        async with self._cache_cleanup_lock:
+            ticket, message = self.retries.claim(event, reply, kind, quoted)
+            if ticket:
+                self._active_media_flows += 1
+        if not ticket:
+            trace.target, trace.outcome = "message.retry", message
+            await event.send(event.plain_result(message))
+            return
+        total = len(ticket.claimed)
+        pending = list(ticket.claimed)
+        rejected = []
+        sent = missing = unknown = 0
+        try:
+            grace = max(Config.FILE_SEND_GRACE_SECONDS, cfg.relay.file_token_ttl if cfg.relay.enabled else 0)
+            await asyncio.to_thread(self.retries.extend_delivery, ticket, grace)
+            while pending:
+                item = pending[0]
+                trace.step(f"补发{label}", f"{total - len(pending) + 1}/{total}")
+                if not Path(item.path).is_file():
+                    missing += 1
+                    pending.pop(0)
+                    continue
+                url = ""
+                if cfg.relay.enabled and not (kind == "image" and cfg.download.shared_image_dir
+                                               and event.get_platform_name() == "aiocqhttp"):
+                    url = await register_file_with_token_service(
+                        item.path, cfg.relay.callback_api_base, cfg.relay.file_token_ttl,
+                    ) or ""
+                pending.pop(0)
+                try:
+                    result = await self.message_sender.retry_file(event, item, url, cfg, trace)
+                except Exception as exc:
+                    logger.warning(f"补发回执不明（{type(exc).__name__}）")
+                    result = "unknown"
+                if result == "sent":
+                    sent += 1
+                elif result == "rejected":
+                    rejected.append(item)
+                elif result == "skipped":
+                    missing += 1
+                else:
+                    unknown += 1
+        finally:
+            self.retries.finish(ticket, [*rejected, *pending])
+            self._active_media_flows -= 1
+        parts = [f"{label}补发成功 {sent}/{total}"]
+        if rejected:
+            parts.append(f"协议端拒绝 {len(rejected)} 项")
+        if missing:
+            parts.append(f"缓存已失效或不可发送 {missing} 项，请重新解析")
+        if unknown:
+            parts.append(f"未确认送达 {unknown} 项，请先核对聊天记录")
+        trace.outcome = "，".join(parts)
+        trace.status = "success" if sent == total else "error"
+        trace.target = "" if sent == total else "message.retry"
+        if not trace.chat or sent != total:
+            await event.send(event.plain_result(trace.outcome))
+
     async def _handle_clean_cache(self, event: AstrMessageEvent):
         cache_dir = self.download_manager.cache_dir
         if not cache_dir:
@@ -1272,6 +1352,7 @@ class VideoParserPlugin(Star):
                         cleanup_marked_in,
                         cache_dir,
                     )
+                    self.retries.tickets.clear()
                 except Exception as exc:
                     cleanup_error = exc
                     logger.warning(f"管理员清理缓存失败: {exc}")
@@ -1308,7 +1389,7 @@ class VideoParserPlugin(Star):
 
     @filter.event_message_type(EventMessageType.ALL)
     async def auto_parse(self, event: AstrMessageEvent):
-        async with ParseTrace(event, self.config_manager.admin, self.panel.history) as trace:
+        async with ParseTrace(event, self.config_manager.admin, self.panel.history, self.panel.live) as trace:
             await self._handle_message(event, trace)
 
     async def _handle_message(self, event: AstrMessageEvent, trace: ParseTrace) -> None:
@@ -1354,6 +1435,15 @@ class VideoParserPlugin(Star):
         original_kw = cfg.message.text_metadata.original_keyword
         link_kw = cfg.message.text_metadata.link_keyword
         command = original_message_text.strip()
+        retry = cfg.message.retry
+        if command and retry.minutes and command in (retry.video, retry.image):
+            reply = next((node for node in event.get_messages() or [] if isinstance(node, Reply)), None)
+            if reply is not None:
+                kind = "video" if command == retry.video else "image"
+                await self._retry_quoted_media(event, reply, kind, trace)
+            else:
+                await event.send(event.plain_result("请引用机器人发出的补发提示，再发送补发关键词。"))
+            return
         if command and command in (original_kw, link_kw):
             reply = next((node for node in event.get_messages() if isinstance(node, Reply)), None)
             if reply is not None and await self._send_quoted_originals(event, reply, cfg, links=command == link_kw):
@@ -1488,84 +1578,165 @@ class VideoParserPlugin(Star):
             async with aiohttp.ClientSession(
                 timeout=timeout, requote_redirect_url=False
             ) as session:
-                metadata_list = await self.parser_manager.parse_text(
-                    parse_text, session, links_with_parser=links_with_parser,
-                    text_only_platforms=None if zip_requested else {
-                        parser.name for _, parser in links_with_parser
-                        if not cfg.parser_output.output_for_controller(parser.name)[1]
-                    },
+                await self._parse_and_deliver_groups(
+                    event, session, trace, links_with_parser, parse_text, cfg,
+                    quote_source_message_id, zip_requested, card_title_matched,
                 )
-                if self.parse_record_manager.same_link.enabled:
-                    await asyncio.to_thread(
-                        self.parse_record_manager.record_metadata_links,
-                        metadata_list,
-                    )
-                self._trigger_bilibili_cookie_assist_if_needed()
-                if not metadata_list:
-                    trace.status, trace.target = "warning", "platform:" + trace.platforms[0]
-                    trace.outcome = "解析器未返回作品，可能已跳过或暂不可用"
-                    if cfg.admin.debug_active:
-                        self.logger.debug("解析后未获得任何元数据")
-                    if zip_requested:
-                        await event.send(
-                            event.plain_result("引用消息中的链接未获得可归档解析结果。")
-                        )
-                    return
-                self._apply_output_flags(metadata_list)
-                failures = sum(bool(item.get("error")) for item in metadata_list)
-                trace.step("解析完成", f"结果 {len(metadata_list)} 条，失败 {failures} 条")
-                if zip_requested:
-                    # 归档是独立导出能力，不继承聊天展示的仅文本/仅媒体开关。
-                    for metadata in metadata_list:
-                        metadata["_enable_text_metadata"] = True
-                        metadata["_enable_rich_media"] = True
-                        metadata["_text_metadata_fields"] = {
-                            "title": True,
-                            "author": True,
-                            "timestamp": True,
-                            "original_link": True,
-                            "description": True,
-                            "summary": cfg.message.text_metadata.show_summary,
-                        }
-
-                has_valid_metadata = any(
-                    self._metadata_has_output_candidate(metadata)
-                    for metadata in metadata_list
-                )
-
-                if not has_valid_metadata:
-                    trace.target = "platform:" + trace.platforms[0]
-                    trace.outcome = "当前输出设置下没有可发送的内容"
-                    if cfg.admin.debug_active:
-                        self.logger.debug(
-                            "解析后未获得任何有效元数据（可能是直播链接或解析失败）"
-                        )
-                    if zip_requested:
-                        await event.send(
-                            event.plain_result("引用消息中的链接没有可归档内容。")
-                        )
-                    return
-
-                if cfg.translation.repository_summary:
-                    await self.repository_summarizer.apply(metadata_list, self._event_context(event))
-                translation_task, translation_metadata_list = self._start_translation_task(
-                    metadata_list, event
-                )
-
-                try:
-                    await self._process_and_send_metadata(
-                        event=event,
-                        session=session,
-                        metadata_list=metadata_list,
-                        cfg=cfg,
-                        quote_source_message_id=quote_source_message_id,
-                        zip_requested=zip_requested,
-                        translation_task=translation_task,
-                        translation_metadata_list=translation_metadata_list,
-                        trace=trace,
-                        card_title_matched=card_title_matched,
-                    )
-                finally:
-                    await self._cancel_background_task(translation_task, "后台翻译")
         finally:
             await self._cancel_background_task(reaction_task, "表情回应")
+
+    async def _parse_and_deliver_groups(
+        self, event, session, trace, links, text, cfg, quote_id, archive, card_title_matched,
+    ) -> None:
+        """并发解析，按原文顺序判重，最多提前两组下载。仅当前组可发送。"""
+        groups = delivery_groups(
+            links, cfg.message.aggregation,
+            onebot=event.get_platform_name() == "aiocqhttp", archive=archive,
+        )
+        total = len(groups)
+        records = self.parse_record_manager
+        reserved = {
+            records.build_link_key(url, parser.name) for url, parser in links
+        } if records.same_link.enabled else set()
+        text_only = None if archive else {
+            parser.name for _, parser in links
+            if not cfg.parser_output.output_for_controller(parser.name)[1]
+        }
+        seen = set()
+        prepared = [asyncio.Event() for _ in groups]
+        turns = [asyncio.Event() for _ in groups]
+        parts = [
+            trace if total == 1 else trace.batch(i + 1, total, list(dict.fromkeys(p.name for _, p in group)))
+            for i, group in enumerate(groups)
+        ]
+
+        async def process(index, group, part):
+            try:
+                # 解析器内部已有并发上限。此处的顺序屏障只约束判重与发送。
+                items = await self.parser_manager.parse_text(
+                    text, session, links_with_parser=group, text_only_platforms=text_only,
+                )
+                if index:
+                    await prepared[index - 1].wait()
+                if index >= 3:
+                    await turns[index - 2].wait()
+                distinct = unique_results(items, seen)
+                if items and not distinct:
+                    part.status = "duplicate"
+                    part.step("跳过重复作品")
+                    return
+                if records.same_link.enabled and distinct:
+                    blocked = await asyncio.to_thread(
+                        records.record_metadata_links, distinct, reserved=reserved,
+                    )
+                    if blocked:
+                        distinct = [item for n, item in enumerate(distinct) if n not in blocked]
+                        part.step("短链限频", f"已跳过 {len(blocked)} 条")
+                        if not distinct:
+                            part.status, part.target = "skip", "parse_rate_limit"
+                            part.outcome = "短链对应的作品已触发频率限制"
+                            if archive:
+                                await event.send(event.plain_result("引用的作品已触发解析频率限制，请稍后再试。"))
+                            return
+                prepared[index].set()
+                await self._deliver_group(
+                    event, session, part, distinct, cfg, quote_id, archive, card_title_matched, turns[index],
+                )
+            except Exception as exc:
+                if total == 1:
+                    raise
+                self.logger.exception(f"第 {index + 1} 组处理失败（{type(exc).__name__}）")
+                part.status, part.target = "error", "admin.debug"
+                part.outcome = f"{part.phase}失败，请检查调试日志"
+                part.step("单组处理失败", type(exc).__name__)
+            finally:
+                prepared[index].set()
+
+        tasks = [asyncio.create_task(process(i, group, parts[i])) for i, group in enumerate(groups)]
+        try:
+            for part, turn, task in zip(parts, turns, tasks):
+                if total > 1:
+                    part.live = trace.live
+                    part.publish()
+                turn.set()
+                await task
+            if total > 1:
+                trace.combine(parts)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _deliver_group(
+        self, event, session, trace, metadata_list, cfg, quote_source_message_id,
+        zip_requested, card_title_matched, turn,
+    ) -> None:
+        self._trigger_bilibili_cookie_assist_if_needed()
+        if not metadata_list:
+            trace.status, trace.target = "warning", "platform:" + trace.platforms[0]
+            trace.outcome = "解析器未返回作品，可能已跳过或暂不可用"
+            if cfg.admin.debug_active:
+                self.logger.debug("解析后未获得任何元数据")
+            if zip_requested:
+                await event.send(
+                    event.plain_result("引用消息中的链接未获得可归档解析结果。")
+                )
+            return
+        self._apply_output_flags(metadata_list)
+        failures = sum(bool(item.get("error")) for item in metadata_list)
+        trace.step("解析完成", f"结果 {len(metadata_list)} 条，失败 {failures} 条")
+        if zip_requested:
+            # 归档是独立导出能力，不继承聊天展示的仅文本/仅媒体开关。
+            for metadata in metadata_list:
+                metadata["_enable_text_metadata"] = True
+                metadata["_enable_rich_media"] = True
+                metadata["_text_metadata_fields"] = {
+                    "title": True,
+                    "author": True,
+                    "timestamp": True,
+                    "original_link": True,
+                    "description": True,
+                    "summary": cfg.message.text_metadata.show_summary,
+                }
+
+        has_valid_metadata = any(
+            self._metadata_has_output_candidate(metadata)
+            for metadata in metadata_list
+        )
+
+        if not has_valid_metadata:
+            trace.target = "platform:" + trace.platforms[0]
+            trace.outcome = "当前输出设置下没有可发送的内容"
+            if cfg.admin.debug_active:
+                self.logger.debug(
+                    "解析后未获得任何有效元数据（可能是直播链接或解析失败）"
+                )
+            if zip_requested:
+                await event.send(
+                    event.plain_result("引用消息中的链接没有可归档内容。")
+                )
+            return
+
+        if cfg.translation.repository_summary:
+            await self.repository_summarizer.apply(metadata_list, self._event_context(event))
+        translation_task, translation_metadata_list = self._start_translation_task(
+            metadata_list, event
+        )
+
+        try:
+            await self._process_and_send_metadata(
+                event=event,
+                session=session,
+                metadata_list=metadata_list,
+                cfg=cfg,
+                quote_source_message_id=quote_source_message_id,
+                zip_requested=zip_requested,
+                translation_task=translation_task,
+                translation_metadata_list=translation_metadata_list,
+                trace=trace,
+                turn=turn,
+                card_title_matched=card_title_matched,
+            )
+        finally:
+            await self._cancel_background_task(translation_task, "后台翻译")

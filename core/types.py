@@ -139,6 +139,7 @@ class LinkBuildMeta(TypedDict):
     preserve_order: bool
     section_starts: List[Any]
     image_nodes: Dict[int, Any]
+    image_files: Dict[int, str]
     inline_images: List[Any]
     base_nodes: List[Any]
     comment_nodes: List[Any]

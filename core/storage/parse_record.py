@@ -1,6 +1,7 @@
 """解析频率限制与持久化记录。"""
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -178,6 +179,16 @@ class ParseRecordManager:
     def build_link_key(cls, url: str, parser_name: Any = "") -> str:
         parser = str(parser_name or "unknown").strip() or "unknown"
         canonical = cls.canonicalize_url(url)
+        if parser == "xiaohongshu" and canonical:
+            # 和单条消息的笔记去重规则一致。短链尚未展开时保留大小写敏感的路径。
+            parsed = urlparse(canonical)
+            host = parsed.hostname or ""
+            note = re.fullmatch(r"/(?:explore|discovery/item)/([A-Za-z0-9_-]+)", parsed.path)
+            if note and any(host == domain or host.endswith("." + domain)
+                            for domain in ("xiaohongshu.com", "rednote.com")):
+                return f"xiaohongshu:note:{note.group(1)}"
+            if host in ("xhslink.com", "xhslink.cn"):
+                return f"xiaohongshu:short:{host}{parsed.path}"
         return f"{parser}:{canonical}" if canonical else ""
 
     def try_acquire_user_attempt(
@@ -286,10 +297,12 @@ class ParseRecordManager:
         metadata_list: Iterable[Dict[str, Any]],
         *,
         now: Optional[float] = None,
-    ) -> None:
-        """解析完成后记录平台返回的最终链接别名。"""
+        reserved: Optional[set[str]] = None,
+    ) -> set[int]:
+        """记录最终链接别名，返回展开后发现已超限的小红书短链下标。"""
+        blocked = set()
         if not self.same_link.enabled:
-            return
+            return blocked
 
         current = int(now or time.time())
         with self._lock:
@@ -298,8 +311,8 @@ class ParseRecordManager:
             changed = False
             seen_keys = set()
 
-            for metadata in metadata_list or []:
-                if not isinstance(metadata, dict):
+            for index, metadata in enumerate(metadata_list or []):
+                if not isinstance(metadata, dict) or metadata.get("error"):
                     continue
                 parser_name = (
                     metadata.get("parser_name") or
@@ -313,15 +326,22 @@ class ParseRecordManager:
                 if (
                     not final_key or
                     final_key == source_key or
+                    (reserved and final_key in reserved) or
                     final_key in seen_keys
                 ):
                     continue
                 seen_keys.add(final_key)
+                if (final_key.startswith("xiaohongshu:note:") and
+                        self._count_recent("links", final_key, current, self.same_link.window_seconds)
+                        >= self.same_link.max_count):
+                    blocked.add(index)
+                    continue
                 self._append_timestamp("links", final_key, current)
                 changed = True
 
             if changed:
                 self._save(current)
+        return blocked
 
     def _load(self) -> None:
         if self._loaded:
@@ -349,6 +369,16 @@ class ParseRecordManager:
                 ),
                 "updated_at": data.get("updated_at", 0),
             }
+            # 兼容曾以完整 URL 作为键的窗口。旧版可能同时记录原地址及解析后的别名。
+            records = self._records["links"]
+            for key in list(records):
+                if not key.startswith(("xiaohongshu:https://", "xiaohongshu:http://")):
+                    continue
+                clean = self.build_link_key(key.partition(":")[2], "xiaohongshu")
+                if clean and clean != key:
+                    previous = self._normalize_timestamps(records.pop(key))
+                    existing = self._normalize_timestamps(records.get(clean))
+                    records[clean] = sorted(set(previous + existing))
         except Exception as e:
             self._backup_corrupt_record_file()
             logger.warning(f"读取解析频率记录失败，已重置记录: {e}")

@@ -14,6 +14,7 @@ import aiohttp
 from ..logger import logger
 
 from ..constants import Config
+from ..media_policy import exceeds_limit
 from ..message_adapter.readme_renderer import render_readme_images
 from ..metadata_state import refresh_media_state
 from ..storage import cleanup_directory, cleanup_file
@@ -295,11 +296,7 @@ class DownloadManager:
             if status_code == 403:
                 denied_seen = True
                 continue
-            if (
-                size_mb is not None
-                and self.max_video_size_mb > 0
-                and size_mb > self.max_video_size_mb
-            ):
+            if exceeds_limit(size_mb, self.max_video_size_mb):
                 size_limit_value = size_mb
                 size_limit_reason = (
                     f"视频大小超过限制（{size_mb:.1f}MB > "
@@ -941,11 +938,7 @@ class DownloadManager:
                     video_status_codes[idx] = status_code
                 if size_mb is not None:
                     video_sizes[idx] = size_mb
-                if (
-                    size_mb is not None
-                    and self.max_video_size_mb > 0
-                    and size_mb > self.max_video_size_mb
-                ):
+                if exceeds_limit(size_mb, self.max_video_size_mb):
                     cleanup_file(file_path)
                     file_paths[position] = None
                     video_modes[idx] = "skip"

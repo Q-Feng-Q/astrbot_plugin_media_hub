@@ -395,6 +395,46 @@ details .help.link { margin: 0 0 12px; }
 .change-line .link { flex-shrink: 0; }
 .probe textarea, #draftTip { margin: 14px 0; }
 .probe-actions { margin-bottom: 10px; }
+#reloadNeeded { margin: 0 auto 14px; max-width: 980px; }
+#reloadNeeded button { flex-shrink: 0; }
+.preview-limit, .video-rules { padding: 12px 14px; border-radius: 10px; font-size: 13px; }
+.preview-limit small { display: block; margin: 3px 0 8px; color: inherit; }
+.video-rules { margin: 0 0 16px; background: var(--quiet); }
+.video-rules > div {
+  display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  margin-top: 6px; color: var(--muted);
+}
+.video-rules small { margin-top: 10px; display: block; }
+.record-filters { display: grid; grid-template-columns: minmax(0,1fr) 130px; gap: 10px; margin-bottom: 14px; }
+.record-filters .search-box { min-width: 0; background: var(--field); border-color: var(--line-strong); }
+.record-filters select { height: 38px; }
+#recordCount { font-variant-numeric: tabular-nums; }
+#pollError { margin-bottom: 12px; }
+.chat-active {
+  display: grid; grid-template-columns: minmax(100px,1fr) minmax(0,2fr) auto;
+  align-items: center; gap: 8px 14px; background: var(--selected); overflow-wrap: anywhere;
+  border: 1px solid var(--line); border-radius: 11px; padding: 12px 15px; margin-bottom: 12px;
+}
+.chat-active > div { display: grid; gap: 3px; }
+.chat-active > div:first-child { padding-left: 16px; position: relative; }
+.chat-active > div:first-child::before {
+  content: ""; position: absolute; top: 7px; left: 0; width: 7px; height: 7px;
+  background: var(--primary); box-shadow: 0 0 0 4px var(--soft); border-radius: 50%;
+}
+.chat-active .live-time { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--primary); }
+#records summary > div, #records .steps div { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .chat-active { grid-template-columns: minmax(0,1fr) auto; font-size: 13px; }
+  .chat-active > div:nth-child(2) { grid-column: 1 / -1; padding-left: 16px; }
+  .chat-active .live-time { grid-area: 1 / 2; }
+  .record-filters { grid-template-columns: minmax(0,1fr) 100px; gap: 7px; }
+  .record-filters .search-box { padding-inline: 8px; gap: 4px; }
+  #reloadNeeded { flex-wrap: wrap; }
+}
+@media (max-width: 410px) {
+  #recordCount { order: 3; flex-basis: 100%; margin: -10px 0 4px; }
+  .record-filters { grid-template-columns: 1fr; }
+}
 #testResult:not(:empty), #records details[open] { padding-bottom: 16px; }
 #records details { border-top: 1px solid var(--line); }
 #records summary > div { flex: 1; }

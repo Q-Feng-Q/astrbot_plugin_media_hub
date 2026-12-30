@@ -26,7 +26,7 @@
   const fieldIndex = new Map();
   let schema, baseline, draft, providers, revision, platforms;
   let active = "parsers", filter = "all", keyword = "", pending = false;
-  let changes = [], preview = false;
+  let changes = [], preview = false, reloadRequired = false, stale = false;
 
   function get(obj, path) {
     return path.split(".").reduce((val, key) => val?.[key], obj);
@@ -72,7 +72,7 @@
     trigger:"触发方式","message.packing":"发送方式","message.text_metadata":"正文与卡片",
     "message.media_display":"视频、图片与音频","message.hot_comments":"评论",translation:"翻译与 AI 总结",
     admin:"管理与调试",download:"下载与缓存",media_relay:"媒体中转",proxy:"网络代理",
-    "message.archive":"ZIP 归档",bilibili_enhanced:"登录与画质","message.reaction":"表情回应","message.opening":"开场语",
+    "message.archive":"ZIP 归档","message.retry":"失败后补发",bilibili_enhanced:"登录与画质","message.reaction":"表情回应","message.opening":"开场语",
   };
   const fieldTitle = f => sectionNames[f.path] || f.description.replace(/^(发送行为|附加内容|导出行为)：/, "");
   function precondition(path) {
@@ -81,6 +81,7 @@
     const dep = field && dependency(field);
     if (dep) return dep.target;
     const {message:m,translation:t} = draft;
+    if (["message.retry.video","message.retry.image"].includes(path) && !m.retry.minutes) return "message.retry.minutes";
     const on = onPlatforms();
     if (path.startsWith("message.media_display") && !on.some(p=>outputKey("media_platforms",p.id))) return "parsers";
     if (path === "message.media_display.forward_video_limit_mb" &&
@@ -112,8 +113,16 @@
     const dirty = count > 0;
     $("save").disabled = $("undo").disabled = $("status").disabled = pending || !dirty;
     $("saveLabel").textContent = pending ? "处理中…" : preview ? "保存预览" : "保存并应用";
-    $("status").className = dirty ? "changed" : "";
-    $("status").textContent = dirty ? `${count} 项改动 ›` : preview ? "离线预览" : "已同步";
+    $("status").className = dirty || reloadRequired || stale ? "changed" : "";
+    $("status").textContent = dirty ? `${count} 项改动 ›` : stale ? "需重新读取" : reloadRequired ? "待重载" : preview ? "离线预览" : "已同步";
+    $("reloadNeeded").hidden = !reloadRequired && !stale;
+    $("reloadText").textContent = stale ? "配置已在其他页面更新。请重新读取后再测试或保存。" :
+      "已保存，待重载。机器人仍使用旧设置，链接测试和环境检查已暂停。" + (dirty ? "请先保存或撤销新改动。" : "");
+    $("applyReload").disabled = pending || (!stale && dirty);
+    $("applyReload").textContent = stale ? "重新读取配置" : "重试重载";
+    if (stale) $("save").disabled = true;
+    if ($("runCheck")) $("runCheck").disabled = checking || pending || preview || reloadRequired || stale;
+    if ($("runTest")) $("runTest").disabled = !!job || sending || pending || preview || reloadRequired || stale;
     const affected = new Set(changes.map(groupFor));
     document.querySelectorAll("[data-nav]").forEach(el=>el.classList.toggle("modified",affected.has(el.dataset.nav)));
     document.querySelectorAll("[data-field]").forEach(el=>el.classList.toggle("modified",changes.includes(el.dataset.field)));
@@ -504,6 +513,9 @@
     "message.media_display.forward_video_limit_mb":"达到此大小时视频单发，正文和热评仍可合并。填 0 关闭拆分。",
     "message.media_display.audio_send_mode":"音频始终单独发送。",
     "message.media_display.interleave_images":"适用于支持图文混排的文章。",
+    "message.retry.minutes":"仅保留被明确拒绝的媒体。填 0 关闭补发。",
+    "download.max_video_size_mb":"超过上限跳过视频，保留其他可用内容。",
+    "download.large_video_threshold_mb":"超过此值，整条作品逐条发送。填 0 关闭。",
     "message.text_metadata.render_paginate":"长正文和仓库 README 截图可分页。",
     "admin.debug":"保存后常驻开启，也可从侧栏临时调试。",
     "admin.debug_chat":"在会话结果前后各发送一条带插件名的标记。",
@@ -531,7 +543,7 @@
         ${small?`<p>${escape(small)}</p>`:""}</div>
       <div class="control">${renderControl(field)}</div></div>`;
   }
-  const folded = new Set(["translation","message.reaction","message.opening","message.archive","download",
+  const folded = new Set(["translation","message.reaction","message.opening","message.archive","message.retry","download",
     "proxy","media_relay","parse_rate_limit","permissions.blacklist","permissions.whitelist","bilibili_enhanced.admin_assist"]);
   function renderGroup(path,style="card") {
     const group = fieldIndex.get(path);
@@ -547,6 +559,8 @@
         <small class="note">合并转发适用于 OneBot v11，其他适配器逐条发送。音频和大文件单发。</small>`;
     }
     const help = path==="message.hot_comments" ? `<div class="note">${action("parsers","按平台设置热评")}</div>` :
+      path==="message.media_display" ? '<div id="videoRules" class="video-rules"></div>' :
+      path==="message.retry" ? '<p class="note">由原请求人或管理员在同一会话引用失败提示补发。回执不明时请先核对聊天记录。重载插件会清空补发记录。</p>' :
       path==="admin" ? `<div class="debug-sample"><strong>调试消息示例</strong><p>【媒体解析中枢】#a13f02 开始</p>
         <small>解析结果在两条标记之间发送，可按编号查找日志。</small><p>【媒体解析中枢】#a13f02 结束 · 解析成功 1/1 · 2.30 秒</p></div>` : "";
     const title = escape(fieldTitle(group));
@@ -564,11 +578,37 @@
     }
     if ($("noMedia")) $("noMedia").hidden = visibleField("message.media_display");
     if ($("noText")) $("noText").hidden = visibleField("message.text_metadata");
+    if ($("videoRules")) {
+      const mb = (value,op) => value>0 ? op+value+" MB" : "已关闭";
+      $("videoRules").innerHTML = '<strong>视频大小如何影响发送</strong>' + [
+        ["跳过视频", mb(draft.download.max_video_size_mb,"超过 "), "download.max_video_size_mb"],
+        ["仅视频单发", mb(draft.message.media_display.forward_video_limit_mb,"达到 "), "message.media_display.forward_video_limit_mb"],
+        ["整条作品逐条发", mb(draft.download.large_video_threshold_mb,"超过 "), "download.large_video_threshold_mb"],
+      ].map(([label,value,path])=>`<div><span>${label}</span>${action(path,escape(value))}</div>`).join("")+
+        '<small>先检查下载上限，再判断整条作品和其中的视频是否需要单发。拆分仅影响合并转发。</small>';
+    }
     if ($("risks")) $("risks").innerHTML = risks().map(([msg,target]) =>
       `<div class="notice warning">${icon("info")}<span>${escape(msg)}</span>${action(target)}</div>`).join("");
   }
+  function commandConflict() {
+    const {retry,archive,text_metadata:meta} = draft.message;
+    if (!retry.minutes) return "";
+    const bili = draft.bilibili_enhanced;
+    const login = bili.use_cookie && bili.admin_assist.enable ? bili.admin_assist.command.trim().toLowerCase() : "";
+    const used = new Set([draft.admin.clean_cache_keyword.trim() || "清理媒体",archive.command,meta.original_keyword,
+      meta.link_keyword,...draft.trigger.keywords].map(v=>v.trim()));
+    for (const key of ["video","image"]) {
+      const value=retry[key].trim();
+      if (!value) continue;
+      if (used.has(value) || value.toLowerCase()===login) return "message.retry."+key;
+      used.add(value);
+    }
+    return "";
+  }
   function risks() {
     const items = [];
+    const conflict = commandConflict();
+    if (conflict) items.push(["补发关键词与其他指令重复，请更换或留空关闭。",conflict]);
     if (!onPlatforms().length) items.push(["全部平台已关闭，无法解析新链接。","parsers"]);
     if (!draft.trigger.auto_parse && !draft.trigger.keywords.some(v=>v.trim())) items.push(["自动解析已关闭，也没有可用的手动触发关键词。","trigger.keywords"]);
     const list = draft.permissions.whitelist;
@@ -579,6 +619,7 @@
     return items;
   }
   function renderView() {
+    stopActivity();
     $("title").textContent = sections[active][0];
     renderNav();
     const withPreview = ["parsers","message"].includes(active);
@@ -591,7 +632,7 @@
         <div class="notice info" id="noText"><span>当前没有平台发送文本，正文和热评设置已收起。</span>${action("parsers","选择输出内容")}</div>
         ${renderGroup("message.text_metadata")}${renderGroup("message.hot_comments")}
         <div class="notice info" id="noMedia"><span>当前没有平台发送媒体，格式设置已收起。</span>${action("parsers","选择输出内容")}</div>
-        ${["message.media_display","message.opening","message.reaction","message.archive","translation"].map(p=>renderGroup(p)).join("")}`;
+        ${["message.media_display","message.retry","message.opening","message.reaction","message.archive","translation"].map(p=>renderGroup(p)).join("")}`;
     }
     if (active==="trigger") $("view").innerHTML = '<div id="risks"></div>' + groups.trigger.map(p=>renderGroup(p)).join("");
     if (active==="system") $("view").innerHTML = checkCard() + groups.system.map(p=>renderGroup(p)).join("");
@@ -681,7 +722,13 @@
     const rich = outputKey("media_platforms",id);
     const comments = text ? commentCount(id) : 0;
     const images = !rich ? 0 : gallery ? 3 : video && media.video_cover_only ? 1 : 0;
-    const hasClip = video && rich && !images;
+    const seconds = scene==="large" ? 180 : 45;
+    const requestedClip = video && rich && !images;
+    const maxSize = draft.download.max_video_size_mb;
+    const maxSeconds = draft.download.max_video_duration_seconds;
+    const overDuration = requestedClip && maxSeconds>0 && seconds>maxSeconds;
+    const overSize = requestedClip && maxSize>0 && size>maxSize;
+    const hasClip = requestedClip && !overDuration && !overSize;
     const title = audio ? "晚风电台 · 城市漫步" : "下班后，去海边看日落";
     const summary = show("summary") && (video ? id==="bilibili" && translation.video_summary_enabled :
       gallery && translation.summary_categories.length>0);
@@ -727,15 +774,21 @@
     const music = song ? file("music",media.audio_send_mode==="语音" ? ")))  32″" : audio ? title+".mp3" : "图集背景音乐.mp3",
       media.audio_send_mode==="语音" ? "单独发送语音" : "音频文件 · 单独发送") : "";
     if (!enabled(id)) return `<div class="preview-empty">${nameOf(id)}解析已关闭${action("platform:"+id,"查看平台")}</div>`;
-    if (!nodes.length && !music && !singleClip) return `<div class="preview-empty">当前没有可预览的内容${action("platform:"+id,"检查输出选项")}</div>`;
+    const empty = !nodes.length && !music && !singleClip;
+    const reason = overDuration ? `${seconds} 秒超过 ${maxSeconds} 秒上限` : `${size} MB 超过 ${maxSize} MB 上限`;
+    const kept = [body && "正文",comments && "可用热评"].filter(Boolean).join("及");
+    const limitMessage = overSize || overDuration ? `<div class="preview-limit warning"><strong>跳过视频${kept?"，保留"+kept:""}</strong>
+      <small>${escape(reason)}${empty?"，没有其他可发送的内容":""}</small>
+      ${action(overDuration?"download.max_video_duration_seconds":"download.max_video_size_mb","调整限制")}</div>` : "";
+    if (empty) return limitMessage || `<div class="preview-empty">当前没有可预览的内容${action("platform:"+id,"检查输出选项")}</div>`;
     const forward = merged && nodes.length && !(singleClip && nodes.length===1 && !card);
     const output = forward ? `<div class="forward"><strong>${icon("merge",15)} 合并转发</strong>${nodes.join("")}</div>` : nodes.join("");
     const debugOn = (draft.admin.debug || until>Date.now()) && draft.admin.debug_chat;
-    return `<div class="mock-head">${logo(platform(id))}<div><strong>媒体解析中枢</strong>
+    return `${limitMessage}<div class="mock-head">${logo(platform(id))}<div><strong>媒体解析中枢</strong>
        <small>${nameOf(id)} · ${mode===modeLabels[2]?"按条件 · ":""}${forward ? (singleClip?"合并转发，视频单发":"合并转发") : "逐条发送"}</small></div></div>
       ${debugOn?'<small>【媒体解析中枢】#a13f02 开始</small>':""}
-      ${draft.message.quote_user_message?'<small>↪ 引用原消息</small>':""}
       ${opening.enable && opening.content?`<div class="bubble">${escape(opening.content.slice(0,88))}</div>`:""}
+      ${draft.message.quote_user_message && !forward && body?'<small>↪ 引用原消息</small>':""}
       ${output}${singleClip}${music}
       ${debugOn?'<small>【媒体解析中枢】#a13f02 结束</small>':""}`;
   }
@@ -802,13 +855,13 @@
   }
   function checkCard() {
     return `<section class="card group" id="environment">
-      <div class="card-title"><h2>环境检查</h2><button id="runCheck" class="button" type="button" ${checking||preview?"disabled":""}>${icon("gauge")}${checking?"检查中…":"开始检查"}</button></div>
+      <div class="card-title"><h2>环境检查</h2><button id="runCheck" class="button" type="button" ${checking||preview||pending||reloadRequired||stale?"disabled":""}>${icon("gauge")}${checking?"检查中…":"开始检查"}</button></div>
       <small class="note">${preview?"离线预览不连接服务器。":"检查 FFmpeg、缓存、代理和登录状态。只读取已生效设置。"}</small>
       ${checks.map(c=>`<div class="check-row"><strong>${escape(c.label)}</strong><span class="pill ${escape(c.status)}">${({success:"通过",warning:"需检查",error:"异常",info:"提示"})[c.status]}</span>
         <span>${escape(c.detail)}</span>${action(c.target,"设置")}</div>`).join("")}</section>`;
   }
   async function runCheck() {
-    if (checking || preview) return;
+    if (checking || preview || pending || reloadRequired || stale) return;
     checking=true;
     $("environment").outerHTML=checkCard();
     try {
@@ -828,43 +881,99 @@
       <small>${escape(step.detail)}</small></div><small>+${escape(duration(step.ms))}</small></li>`).join("")}</ol>
       ${action(entry.target,entry.target==="test"?"重新测试":"检查设置")}`;
   }
+  let chats = [], recordQuery = "", recordState = "", polling = false, repeatPoll = false;
+  let activityEpoch = 0;
+  const expandedRecords = new Set();
+  function matchesRecord(entry) {
+    const query=recordQuery.trim().replace(/^#/,"").toLowerCase();
+    if (recordState && (entry.status || "running")!==recordState) return false;
+    return !query || entry.id.toLowerCase().includes(query) ||
+      entry.platforms.some(id=>platform(id)?.search.includes(query));
+  }
   function renderActivity() {
-    if (!$("records")) return;
-    const open=new Set(Array.from($("records").querySelectorAll("details[open]"),el=>el.dataset.entry));
-    $("records").innerHTML=records.map(entry=>{
-      const label=entry.platforms.map(nameOf).join("、") || "未识别平台";
-      const date=new Date(entry.time).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
-      return `<details data-entry="${escape(entry.id)}" ${open.has(entry.id)?"open":""}>
-        <summary><div><strong>${escape(label)}</strong><small>${entry.source==="test"?"面板测试":"会话"} · ${escape(date)} · ${escape(duration(entry.ms))} · #${escape(entry.id.slice(0,6))}</small>
-          <div>${escape(entry.summary)}</div></div><span class="pill ${entry.status==="skip"?"info":escape(entry.status)}">${labelFor[entry.status]}</span>${icon("down",16)}</summary>
-          ${recordDetails(entry)}</details>`;
-    }).join("") || '<div class="empty">暂无记录。测试一条链接或向机器人发送分享消息。</div>';
+    const list=$("records");
+    if (!list) return;
+    const live=chats.filter(matchesRecord);
+    const filtered=records.filter(matchesRecord);
+    $("recordCount").textContent = (live.length ? `${live.length} 个处理中 · ` : "") + `${filtered.length} 条记录`;
+    $("liveChats").innerHTML=live.map(entry=>`<div class="chat-active">
+      <div><strong>${escape(entry.platforms.map(nameOf).join("、") || "会话")}</strong>
+        <small>#${escape(entry.id.slice(0,6))}</small></div>
+      <div><span>${entry.group?escape(entry.group)+" · ":""}${escape(entry.phase)}</span>
+        <small>本阶段 ${duration(entry.phase_ms)}</small></div>
+      <span class="live-time">已用 ${duration(entry.ms)}</span></div>`).join("");
+    // 只在历史或筛选发生变化时更新节点，保留展开项、键盘焦点和已选文字。
+    const signature=JSON.stringify([filtered,!!live.length,!!recordQuery,recordState]);
+    if (list._signature!==signature) {
+      list._signature=signature;
+      for (const item of list.querySelectorAll("details")) {
+        if (item.open) expandedRecords.add(item.dataset.entry);
+        else expandedRecords.delete(item.dataset.entry);
+      }
+      for (const id of expandedRecords) if (!records.some(r=>r.id===id)) expandedRecords.delete(id);
+      const empty=live.length ? "" : `<div class="empty">${recordQuery || recordState?"没有匹配的记录，试试其他编号或状态。":"暂无记录。测试一条链接或向机器人发送分享消息。"}</div>`;
+      list.innerHTML=filtered.map(entry=>{
+        const label=entry.platforms.map(nameOf).join("、") || "未识别平台";
+        const date=new Date(entry.time).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+        return `<details data-entry="${escape(entry.id)}" ${expandedRecords.has(entry.id)?"open":""}>
+          <summary><div><strong>${escape(label)}</strong><small>${entry.source==="test"?"面板测试":"会话"} · ${escape(date)} · ${escape(duration(entry.ms))} · #${escape(entry.id.slice(0,6))}</small>
+            <div>${escape(entry.summary)}</div></div><span class="pill ${entry.status==="skip"?"info":escape(entry.status)}">${labelFor[entry.status]}</span>${icon("down",16)}</summary>
+            ${recordDetails(entry)}</details>`;
+      }).join("") || empty;
+    }
     const result=records.find(r=>r.id===lastTest);
-    $("runTest").disabled=!!job || sending || preview;
+    $("runTest").disabled=!!job || sending || pending || preview || reloadRequired || stale;
     $("runTest").textContent=job || sending ? "测试中…" : "开始测试";
-    $("testResult").innerHTML=job ? `<div class="loading"><i></i>${escape(job.phase)} · ${duration(job.ms)}</div>` :
+    const markup=job ? `<div class="loading"><i></i>${escape(job.phase)} · ${duration(job.ms)}</div>` :
       result ? `<div class="notice ${result.status==="skip"?"info":escape(result.status)}"><span>${escape(result.platforms.map(nameOf).join("、"))} ${escape(result.summary)} · ${duration(result.ms)}</span></div>
         ${recordDetails(result)}` : "";
+    if ($("testResult")._markup!==markup) {
+      $("testResult")._markup=markup;
+      $("testResult").innerHTML=markup;
+    }
+  }
+  const canPoll = () => !preview && !pending && active==="test" && !document.hidden && !!$("records");
+  function stopActivity() {
+    clearTimeout(timer);
+    activityEpoch++;
+    repeatPoll=false;
   }
   async function pollActivity() {
     clearTimeout(timer);
-    if (preview || active!=="test") return;
-    const rev=revision;
+    if (!canPoll()) return;
+    if (polling) { repeatPoll=true; return; }
+    polling=true;
+    const epoch=activityEpoch;
+    let delay=4000;
     try {
       const result=unwrap(await bridge.apiGet("settings/activity",{}));
-      if (rev!==revision || active!=="test") return;
-      records=result.history;
+      if (epoch!==activityEpoch || !canPoll()) return;
+      records=result.history || [];
+      chats=result.chats || [];
       job=result.running;
       if (job) lastTest=job.id;
-      if (result.debug) setDebug(result.debug);
+      if (result.debug && (result.debug.permanent!==debug.permanent || result.debug.chat!==debug.chat ||
+          Math.abs((result.debug.remaining || 0)-Math.max(0,until-Date.now())/1000)>2)) setDebug(result.debug);
+      const changed=!!result.revision && result.revision!==revision;
+      if (changed!==stale || (typeof result.reload_required==="boolean" && result.reload_required!==reloadRequired)) {
+        stale=changed;
+        reloadRequired=result.reload_required===true;
+        updateStatus();
+      }
       renderActivity();
-      if (job) timer=setTimeout(pollActivity,1000);
-    } catch (error) {
-      if (active==="test") notice(error.message || "读取记录失败，请刷新重试","error","test","刷新");
+      $("pollError").hidden=true;
+      if (job || chats.length) delay=1000;
+    } catch {
+      if (epoch===activityEpoch && canPoll()) $("pollError").hidden=false;
+      delay=8000;
+    } finally {
+      polling=false;
+      if (canPoll()) timer=setTimeout(pollActivity,repeatPoll ? 0 : delay);
+      repeatPoll=false;
     }
   }
   async function runTest() {
-    if (preview || job || sending) return;
+    if (preview || job || sending || pending || reloadRequired || stale) return;
     const text=$("testLink").value.trim();
     if (!text) {
       $("testLink").focus();
@@ -894,12 +1003,18 @@
       <textarea id="testLink" aria-label="分享链接" rows="3" maxlength="4096" spellcheck="false" placeholder="粘贴一条公开作品链接、分享文案或 BV 号">${escape(testText)}</textarea>
       <div class="probe-actions"><label><input type="checkbox" id="trialDownload" ${trialDownload?"checked":""}>试下载媒体</label>
         <button type="button" id="runTest" class="button primary">开始测试</button></div>
-      <small class="note">每类媒体试读首项，单次最多 8 KiB。不会保存文件、转码或执行 README 截图。</small>
+       <small class="note">每类媒体试读首项，每个地址最多 8 KiB。可读取仅表示地址有效，不能确认整份文件能否下载或送达。</small>
       <div id="testResult" aria-live="polite"></div>
       </section>
-      <section class="card group"><div class="card-title"><h2>最近解析</h2>
+      <section class="card group"><div class="card-title"><h2>最近解析</h2><small id="recordCount"></small>
         <button type="button" class="link" id="refreshLog" ${preview?"disabled":""}>${icon("refresh",15)}刷新</button></div>
-        <small class="note">仅在内存保留最近 30 条，重载后清空。不记录消息、链接和用户 ID。</small>
+        <small class="note">${preview && (records.length || chats.length)?"以下为离线示例，方便体验筛选和排查。":"页面可见时自动更新。仅在内存保留最近 30 条，重载后清空。"}不记录消息、链接和用户 ID。</small>
+        <div class="record-filters">
+          <label class="search-box">${icon("search",16)}<input type="search" id="recordQuery" placeholder="调试编号或平台" aria-label="按调试编号或平台筛选" value="${escape(recordQuery)}"></label>
+          ${choice(["","running","error","warning","skip","success"],["全部状态","处理中","失败","需检查","跳过","成功"],recordState,'id="recordState" aria-label="按解析状态筛选"')}
+        </div>
+        <div id="pollError" class="notice warning" hidden>记录更新失败，稍后自动重试。</div>
+        <div id="liveChats"></div>
         <div id="records"></div></section>${checkCard()}`;
     renderActivity();
     tickDebug();
@@ -1015,6 +1130,7 @@
   function handleInput(event) {
     const el = event.target;
     if (el.id==="testLink") testText=el.value;
+    else if (el.id==="recordQuery") { recordQuery=el.value; renderActivity(); }
     else if (el.id === "platformSearch") {
       keyword = el.value;
       renderRows();
@@ -1039,6 +1155,7 @@
     if (key) return readControl(el);
     if (list) return updateChoiceList(el.closest(".check-list"));
     if (el.id==="trialDownload") { trialDownload=el.checked; return; }
+    if (el.id==="recordState") { recordState=el.value; renderActivity(); return; }
     if (el.id==="quickDebug") {
       draft.admin.debug=el.checked;
       if ($("admin.debug")) $("admin.debug").checked=el.checked;
@@ -1144,6 +1261,10 @@
     } else if (data.dismiss !== undefined) notice();
     else if (target.id === "openMenu") openMenu(true);
     else if (["closeMenu", "shade"].includes(target.id)) openMenu(false);
+    else if (target.id === "applyReload") {
+      if (stale) return $("reload").click();
+      await save(true);
+    }
     else if (target.id === "save") await save();
     else if (target.id === "undo") {
       if (await confirmAction("撤销修改", "将恢复最近读取的配置，所有未保存的修改都会丢失。", "撤销修改")) {
@@ -1177,6 +1298,8 @@
   }
   function busy(value) {
     pending = value;
+    if (value) stopActivity();
+    else if (canPoll()) pollActivity();
     $("view").inert = value;
     $("preview").inert = value;
     tickDebug();
@@ -1186,11 +1309,13 @@
   }
   async function readSettings() {
     const data = unwrap(await bridge.apiGet("settings", {}));
-    if (!data?.schema?.parsers?.items?.favorites || !data?.config?.message?.hot_comments?.overrides || !data.config || !data.revision) throw new Error("面板与插件版本不一致，请重载插件并重新打开面板。");
+    if (!data?.schema?.parsers?.items?.favorites || !data?.config?.message?.hot_comments?.overrides || !data?.config?.message?.retry || !data.revision) throw new Error("面板与插件版本不一致，请重载插件并重新打开面板。");
     schema = data.schema;
     baseline = data.config;
     providers = data.providers || [];
     revision = data.revision;
+    stale = false;
+    reloadRequired = data.reload_required === true;
     preview = data.preview === true;
     draft = structuredClone(baseline);
     fieldIndex.clear();
@@ -1203,13 +1328,16 @@
       return { id, name, index, comments: fieldIndex.get(excludedPath).options.includes(id), video: videos.includes(id), search: [id, name, aliases[id]].join(" ").toLowerCase() };
     });
     setDebug(data.debug);
-    records=[]; checks=[]; job=null; lastTest="";
+    records=preview && data.activity ? data.activity.history : [];
+    chats=preview && data.activity ? data.activity.chats : [];
+    checks=[]; job=null; lastTest="";
+    expandedRecords.clear();
     picked.clear();
     renderView();
   }
 
-  async function save() {
-    if (pending || !changes.length) return;
+  async function save(reloadOnly=false) {
+    if (pending || stale || (reloadOnly ? changes.length || !reloadRequired : !changes.length)) return;
     const patch = {};
     for (const path of changes) {
       const value = get(draft, path);
@@ -1225,15 +1353,22 @@
       }
       set(patch, path, value);
     }
-    const warnings = risks().map(([text])=>text);
+    const conflict = commandConflict();
+    if (!reloadOnly && conflict) {
+      jumpTo(conflict);
+      return notice("补发关键词与其他指令重复，请更换或留空关闭。","error");
+    }
+    const warnings = reloadOnly ? [] : risks().map(([text])=>text);
     if (job) warnings.push("保存后重载会终止正在进行的测试。");
     if (until>Date.now()) warnings.push("重载会结束临时调试。");
-    if (warnings.length && !await confirmAction("确认保存当前配置", warnings.join(" "), "继续保存")) return;
+    if (warnings.length && !await confirmAction(reloadOnly?"确认重载插件":"确认保存当前配置", warnings.join(" "), reloadOnly?"继续重载":"继续保存")) return;
     notice();
     busy(true);
     try {
-      const result = unwrap(await bridge.apiPost("settings/save", { config: patch, revision }));
+      const result = unwrap(await bridge.apiPost("settings/save", { config: patch, revision, ...(reloadOnly ? {reload_only:true} : {}) }));
       if (!result?.ok) throw new Error(result?.message || "保存失败，请检查 AstrBot 日志。");
+      revision = result.revision || revision;
+      reloadRequired = result.reloaded === false;
       // 先在本地移除已提交的明文，即使重载后接口暂时不可用也不保留凭据。
       for (const path of changes) {
         if (fieldIndex.get(path).secret) set(draft, path, { configured: !get(draft, path)?.clear });
@@ -1248,7 +1383,7 @@
       }
       if (preview) notice("已保存到当前预览，未修改 AstrBot。", "success");
       else if (result.unchanged) notice("配置与已保存的内容相同。", "success");
-      else if (result.reloaded) notice("配置已保存，媒体解析中枢已重载。", "success");
+      else if (result.reloaded && !reloadRequired) notice("配置已保存，媒体解析中枢已重载。", "success");
       else notice("配置已保存。请在 AstrBot 插件管理中重载「媒体解析中枢」使设置生效。", "warning");
     } catch (error) {
       notice(error.message || "保存失败，草稿已保留。", "error","reload","重新读取");
@@ -1284,6 +1419,10 @@
   document.addEventListener("click", handleClick);
   $("view").addEventListener("input", handleInput);
   document.addEventListener("change", handleChange);
+  document.addEventListener("visibilitychange", () => {
+    stopActivity();
+    if (canPoll()) pollActivity();
+  });
   setInterval(tickDebug,1000);
   $("search").addEventListener("input", searchEverything);
   $("search").addEventListener("focus", searchEverything);

@@ -16,8 +16,9 @@ from yarl import URL
 
 from .diagnostics import Activity, failure_advice
 from .downloader.image_format import detect_supported_image_format
-from .downloader.utils import check_cache_dir_available, request_url, strip_media_prefixes
+from .downloader.utils import check_cache_dir_available, extract_size_from_headers, request_url, strip_media_prefixes
 from .logger import logger
+from .media_policy import exceeds_limit, expected_video_mode
 from .parser import ParserManager
 from .parser.utils import is_share_host
 
@@ -73,7 +74,7 @@ class _ProbeConnector(aiohttp.TCPConnector):
         return addresses
 
 
-async def _sample(session, raw: str, kind: str, headers: dict, proxy: str | None) -> str:
+async def _sample(session, raw: str, kind: str, headers: dict, proxy: str | None, *, info=None) -> str:
     """只读一个媒体前缀。DASH 取视频轨，HLS 只验证清单。"""
     url = request_url(strip_media_prefixes(raw))
     if not _http_address(url):
@@ -103,6 +104,9 @@ async def _sample(session, raw: str, kind: str, headers: dict, proxy: str | None
             return "平台返回了网页或错误信息"
         if kind == "image" and not detect_supported_image_format(bytes(data)):
             return "图片格式无法识别"
+        if (info is not None and hasattr(response, "headers")
+                and not raw.startswith(("dash:", "m3u8:")) and ".m3u8" not in raw.lower()):
+            info["size_mb"] = extract_size_from_headers(response)
         return ""
 
 
@@ -113,6 +117,9 @@ async def _test_media(plugin, session, item, record: Activity) -> tuple[str, str
         return "success", "解析成功，按设置仅输出文本", ""
     failures = 0
     tested = 0
+    warnings = []
+    uncertain = False
+    video_plan = ""
     for kind, label in MEDIA:
         groups = item.get(f"{kind}_urls") or []
         if kind == "video" and cfg.message.media_display.video_cover_only and groups:
@@ -123,37 +130,75 @@ async def _test_media(plugin, session, item, record: Activity) -> tuple[str, str
             kind, label = "image", "视频封面"
         elif kind == "video" and groups and plugin.download_manager.get_video_duration_skip_reason(item):
             record.step("跳过视频", "超出已保存的时长限制")
-            return "warning", "视频超过时长上限", "download.max_video_duration_seconds"
+            warnings.append(("视频超过时长上限", "download.max_video_duration_seconds"))
+            continue
         candidates = next((urls for urls in groups if urls), [])
         if not candidates:
             continue
         tested += 1
         error = ""
         proxy = plugin.download_manager._proxy_for(item, kind, cfg.proxy.address)
+        limit = getattr(cfg.download, f"max_{kind}_size_mb", 0) if kind in ("video", "audio") else 0
+        too_large = None
+        size = None
         for url in candidates[:2]:
+            info = {}
             try:
-                error = await _sample(session, url, kind, item.get(f"{kind}_headers") or {}, proxy)
+                error = await _sample(session, url, kind, item.get(f"{kind}_headers") or {}, proxy, info=info)
             except (asyncio.TimeoutError, TimeoutError):
                 error = "试下载超时"
             except (aiohttp.ClientError, OSError, ValueError):
                 error = "无法访问媒体地址"
             if not error:
+                size = info.get("size_mb")
+                if exceeds_limit(size, limit):
+                    too_large = size
+                    continue
+                too_large = None
                 break
-        record.step(label + "试下载", error or "已读取首项数据")
-        failures += bool(error)
+        if too_large is not None:
+            detail = f"{label} {too_large:.1f} MB 超过 {limit:g} MB 上限，预计跳过"
+            warnings.append((detail, f"download.max_{kind}_size_mb"))
+            record.step(label + "试下载", detail)
+            continue
+        if error:
+            failures += 1
+            record.step(label + "试下载", error)
+            continue
+        cached = plugin.download_manager.cache_dir_available
+        if not cached and (kind in ("audio", "image") or plugin.download_manager._video_requires_local(
+            candidates, bool(item.get("video_force_download") or item.get("video_decryption_keys"))
+        )):
+            detail = f"{label}可读取，当前缓存不可用，可能跳过"
+            warnings.append((detail, "download.cache_dir"))
+            record.step(label + "试下载", detail)
+            continue
+        if size is None and kind in ("video", "audio"):
+            uncertain = True
+            detail = "可读取，完整大小未知，下载后再判断限制和发送方式"
+        else:
+            detail = f"可读取 · {size:.1f} MB" if size is not None else "已读取首项数据"
+            if kind == "video":
+                video_plan = expected_video_mode(cfg, item, size, cached)
+                detail += " · " + video_plan
+        record.step(label + "试下载", detail)
     if item.get("readme_url"):
         record.step("跳过 README 截图", "测试不会启动浏览器")
+    if warnings:
+        return "warning", "。".join(msg for msg, _ in warnings), warnings[0][1]
     if not tested:
         return "skip", "解析成功，无可试下载的媒体", ""
     if failures:
         return "warning", f"作品已解析，{failures}/{tested} 类媒体试下载失败", "proxy.address"
-    return "success", f"解析成功，{tested} 类媒体可读取", ""
+    note = "，完整大小未知" if uncertain else ("，" + video_plan if video_plan else "")
+    return "success", f"解析成功，{tested} 类媒体可读取{note}", ""
 
 
 class PanelTools:
     def __init__(self, plugin):
         self.plugin = plugin
         self.history = deque(maxlen=30)
+        self.live = {}
         self.task = None
         self.running = None
         self.check_lock = asyncio.Lock()
@@ -175,8 +220,15 @@ class PanelTools:
 
     def snapshot(self):
         running = self.running
+        now = time.monotonic()
         return {
             "debug": self.debug_status(), "history": list(self.history),
+            "chats": [
+                {"id": row["id"], "platforms": row["platforms"], "phase": row["phase"],
+                 "group": row["group"], "ms": round((now - row["start"]) * 1000),
+                 "phase_ms": round((now - row["phase_start"]) * 1000)}
+                for row in list(self.live.values())[-30:]
+            ],
             "running": None if not running else {
                 "id": running.id, "platforms": running.platforms,
                 "phase": running.steps[-1]["phase"] if running.steps else "识别链接",
@@ -193,6 +245,7 @@ class PanelTools:
         return entry.id
 
     async def close(self):
+        self.live.clear()
         if self.task and not self.task.done():
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)

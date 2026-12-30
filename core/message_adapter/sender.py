@@ -13,8 +13,10 @@ from astrbot.api.message_components import File, Nodes, Plain, Image, Node, Reco
 from ..logger import logger
 
 from ..constants import Config
+from ..media_policy import separate_video
 from ..message_text import MAX_MESSAGE_TEXT_LENGTH, split_message_text
 from ..storage.original_images import OriginalImages
+from ..storage.retry import RetryBook, RetryFile, fingerprint
 from ..types import LinkBuildMeta, VideoDelivery
 from .node_builder import is_pure_image_gallery, summarize_node_counts
 from .shared_images import SharedImageDelivery
@@ -69,9 +71,54 @@ class _Delivery:
     videos: dict[int, VideoDelivery] = field(default_factory=dict)
     succeeded: int = 0
     errors: list[tuple[str, Exception]] = field(default_factory=list)
+    skipped: dict[int, Plain] = field(default_factory=dict)
+    sent_images: int = 0
+    failed_images: int = 0
+    retry: Optional[RetryBook] = None
+    rejected: list[RetryFile] = field(default_factory=list)
+    image_files: dict[int, str] = field(default_factory=dict)
+    receipts: set[str] = field(default_factory=set)
+    texts: set[str] = field(default_factory=set)
+
+    def skip_image(self, text: str) -> Plain:
+        marker = Plain(text)
+        self.skipped[id(marker)] = marker
+        self.step("跳过图片", text)
+        return marker
+
+    @staticmethod
+    def parts(content):
+        for node in content:
+            if isinstance(node, Nodes):
+                for forward in node.nodes:
+                    yield from forward.content
+            elif not isinstance(node, Reply):
+                yield node
+
+    def confirm(self, content, receipt=None) -> None:
+        actual = [p for p in self.parts(content) if id(p) not in self.skipped]
+        if not actual:
+            return
+        self.succeeded += 1
+        self.sent_images += sum(isinstance(part, Image) for part in actual)
+        if self.retry:
+            if isinstance(receipt, dict):
+                receipt = receipt.get("message_id")
+            if isinstance(receipt, (str, int)) and receipt:
+                self.receipts.add(str(receipt))
+            self.texts.update(fingerprint(p.text) for p in actual if isinstance(p, Plain) and p.text.strip())
+
+    def fail_packet(self, kind: str, exc: Exception, content) -> None:
+        for part in self.parts(content):
+            if isinstance(part, Image):
+                self.failed_images += 1
+                path = self.image_files.get(id(part)) or getattr(part, "path", "")
+                if self.retry and path and MessageSender._explicitly_rejected(exc):
+                    self.rejected.append(RetryFile("image", str(path)))
+        self.fail(kind, exc)
 
     def step(self, phase: str, detail: str) -> None:
-        if self.trace is not None and len(self.trace.steps) < 32:
+        if self.trace is not None:
             self.trace.step(phase, detail)
 
     def fail(self, kind: str, error: Exception) -> None:
@@ -260,8 +307,11 @@ class MessageSender:
 
     async def _delivery_batches(
         self, event: AstrMessageEvent, content: list, *, prepared_tokens: Optional[dict[int, str]] = None,
+        report: Optional[_Delivery] = None,
     ) -> AsyncIterator[tuple[list, list[str]]]:
         """在实际 OneBot 请求边界分批，保留每个转发节点的作者和图文顺序。"""
+        if report is None:
+            report = _Delivery()
         forward = bool(content) and isinstance(content[0], Nodes)
         parts = (part for node in content[0].nodes for part in node.content) if forward else content
         if (getattr(event, "get_platform_name", lambda: "")() != "aiocqhttp"
@@ -282,11 +332,16 @@ class MessageSender:
                         raise prepared
                     if isinstance(prepared, Exception):
                         logger.warning(f"发送前读取图片失败：{type(prepared).__name__}")
-                        segment, size, token = Plain("一张图片读取失败，已跳过。"), 0, None
+                        segment, size, token = report.skip_image("一张图片读取失败，已跳过。"), 0, None
                     else:
+                        original = segment
                         segment, size = prepared
+                        if segment is not original and report.retry:
+                            report.image_files[id(segment)] = (
+                                report.image_files.get(id(original)) or getattr(original, "path", "")
+                            )
                         if size + 256 > _ONEBOT_IMAGE_BATCH_BYTES:
-                            segment, size, token = Plain("单张图片编码后超过消息大小上限，已跳过。"), 0, None
+                            segment, size, token = report.skip_image("单张图片编码后超过消息大小上限，已跳过。"), 0, None
                 else:
                     # JSON 转义最多占六个字节，长文本也计入转发包。
                     size = 6 * len(segment.text) if isinstance(segment, Plain) else 0
@@ -322,15 +377,14 @@ class MessageSender:
             return response.get("status") == "failed" or response.get("retcode") not in (None, 0, "0")
         return isinstance(error, NotImplementedError) or type(error).__name__ == "ActionFailed"
 
-    async def _post(self, event, packet: list, tokens: list[str], timeout: float = 0) -> None:
+    async def _post(self, event, packet: list, tokens: list[str], timeout: float = 0):
         if tokens:
             request = self._send_indexed(event, packet, tokens)
         else:
             request = event.send(event.chain_result(packet))
         if timeout:
-            await asyncio.wait_for(request, timeout)
-        else:
-            await request
+            return await asyncio.wait_for(request, timeout)
+        return await request
 
     async def _send_video(self, event, video: Video, report: _Delivery) -> None:
         """单发与被拒后的补发共用策略。没有明确拒绝时绝不切换格式重试。"""
@@ -348,7 +402,7 @@ class MessageSender:
             kind, part = attempts.pop(0)
             report.step("发送视频", f"{kind} · {info.size_mb:.1f} MB" if info.size_mb else kind)
             try:
-                await self._post(event, [part], [], report.timeout)
+                receipt = await self._post(event, [part], [], report.timeout)
             except Exception as exc:
                 if self._explicitly_rejected(exc):
                     if backup and _path_error(exc):
@@ -358,9 +412,13 @@ class MessageSender:
                         report.step("切换发送方式", f"{kind}被明确拒绝，改发{attempts[0][0]}")
                         logger.info(f"协议端拒绝{kind}，改发{attempts[0][0]}")
                         continue
+                    if report.retry and attachment is not None:
+                        path = getattr(attachment, "file_", "") or getattr(video, "path", "")
+                        if path:
+                            report.rejected.append(RetryFile("video", str(path), attachment.name, info.size_mb))
                 report.fail(kind, exc)
                 return
-            report.succeeded += 1
+            report.confirm([part], receipt)
             return
 
     async def _send_rejected_packet(
@@ -376,9 +434,9 @@ class MessageSender:
                 try:
                     await self._send_indexed(event, node.content, list(dict.fromkeys(tokens)))
                 except Exception as exc:
-                    report.fail("图片", exc)
+                    report.fail_packet("图片", exc, node.content)
                 else:
-                    report.succeeded += 1
+                    report.confirm(node.content)
                 continue
             await self._deliver(event, node.content, report)
 
@@ -396,23 +454,23 @@ class MessageSender:
                 if forward and self._explicitly_rejected(exc):
                     await self._send_rejected_packet(event, content[0], report)
                 else:
-                    report.fail("合并转发" if forward else "图片", exc)
+                    report.fail_packet("合并转发" if forward else "图片", exc, content)
                 return
             if receipt is not None:
                 tokens = self._tokens_in(content) if self.page_tokens else []
                 if tokens:
                     await self._bind_originals(receipt, tokens)
-                report.succeeded += 1
+                report.confirm(content, receipt)
                 return
 
         prepared = {} if self.page_tokens and forward else None
-        async for packet, tokens in self._delivery_batches(event, content, prepared_tokens=prepared):
+        async for packet, tokens in self._delivery_batches(event, content, prepared_tokens=prepared, report=report):
             if quote_message_id and not forward:
                 packet = [Reply(id=quote_message_id), *packet]
                 quote_message_id = ""
             has_video = forward and any(isinstance(c, Video) for n in packet[0].nodes for c in n.content)
             try:
-                await self._post(event, packet, tokens, report.timeout if has_video else 0)
+                receipt = await self._post(event, packet, tokens, report.timeout if has_video else 0)
             except Exception as exc:
                 if forward and self._explicitly_rejected(exc):
                     await self._send_rejected_packet(event, packet[0], report, prepared)
@@ -420,9 +478,9 @@ class MessageSender:
                     kind = "含视频的合并转发" if has_video else "合并转发" if forward else {
                         Image: "图片", File: "文件", Record: "音频", Plain: "文本",
                     }.get(type(content[0]), "消息")
-                    report.fail(kind, exc)
+                    report.fail_packet(kind, exc, packet)
             else:
-                report.succeeded += 1
+                report.confirm(packet, receipt)
 
     async def _try_send_content(
         self, event: AstrMessageEvent, content: List[Any], *, quote_message_id: str = "",
@@ -433,6 +491,18 @@ class MessageSender:
         return report.errors[0][1] if report.errors else None
 
     async def _finish_delivery(self, event: AstrMessageEvent, report: _Delivery) -> None:
+        if report.trace:
+            report.trace.has_delivery = report.succeeded > 0
+            skipped = len(report.skipped)
+            total = report.sent_images + report.failed_images + skipped
+            if total:
+                counts = f"图片 {report.sent_images}/{total}"
+                if skipped:
+                    counts += f"，跳过 {skipped} 张"
+                if skipped or report.failed_images:
+                    report.trace.image_issue = counts
+                    report.trace.skipped_images = skipped
+                report.step("图片送达", counts)
         if not report.errors:
             return
         issue, advice = report.describe_errors()
@@ -446,6 +516,13 @@ class MessageSender:
                 _unconfirmed(error) and "视频" in kind for kind, error in report.errors
             ):
                 report.trace.send_target = "download.onebot_video_timeout_seconds"
+        if report.retry and report.rejected:
+            try:
+                notice = await report.retry.offer(event, report.rejected, report.receipts, report.texts)
+                if notice:
+                    summary = summary.rstrip("。") + "。" + notice.rstrip("。")
+            except Exception as exc:
+                logger.warning(f"无法创建补发记录（{type(exc).__name__}）")
         if not report.succeeded:
             raise MessageDeliveryError(summary) from report.errors[0][1]
         # 补发失败只提示一次，提示本身不计作作品发送成功。
@@ -504,19 +581,21 @@ class MessageSender:
         forward_video_limit_mb: float = Config.FORWARD_VIDEO_LIMIT_MB,
         onebot_video_timeout_seconds: float = Config.ONEBOT_VIDEO_TIMEOUT_SECONDS,
         trace: Optional["ParseTrace"] = None,
+        retry_book: Optional[RetryBook] = None,
     ) -> int:
         """按相邻链接的有效策略分组，补发的子项与正常单发共用回执统计。"""
         onebot = event.get_platform_name() == "aiocqhttp"
         report = _Delivery(
             trace=trace, timeout=onebot_video_timeout_seconds if onebot else 0,
-            prefer_file=video_send_mode == "文件",
+            prefer_file=video_send_mode == "文件", retry=retry_book,
         )
         for link in links:
             report.attachments.update(link.get("video_attachments", {}))
             report.videos.update(link.get("video_delivery", {}))
+            report.image_files.update(link.get("image_files", {}))
         separate_videos = {
             key for key, info in report.videos.items()
-            if 0 < forward_video_limit_mb <= info.size_mb
+            if separate_video(info.size_mb, forward_video_limit_mb)
         }
 
         def policy(link: LinkBuildMeta) -> Optional[str]:
@@ -572,7 +651,26 @@ class MessageSender:
                 await self._deliver(event, content, report)
 
         await self._finish_delivery(event, report)
-        return len(report.errors)
+        return len(report.errors) + len(report.skipped)
+
+    async def retry_file(self, event, item: RetryFile, url: str, cfg, trace) -> str:
+        """依次重发领取的文件，只对明确拒绝的项保留再次领取资格。"""
+        report = _Delivery(
+            trace=trace, prefer_file=cfg.message.media_display.video_send_mode == "文件",
+            timeout=cfg.download.onebot_video_timeout_seconds if event.get_platform_name() == "aiocqhttp" else 0,
+        )
+        if item.kind == "video":
+            part = Video.fromURL(url) if url else Video.fromFileSystem(item.path)
+            report.attachments[id(part)] = File(name=item.name, file=item.path, url=url)
+            report.videos[id(part)] = VideoDelivery(item.size_mb)
+        else:
+            part = self._image_from_reference(url or item.path)
+        await self._deliver(event, [part], report)
+        if report.skipped:
+            return "skipped"
+        if not report.errors:
+            return "sent"
+        return "rejected" if self._explicitly_rejected(report.errors[0][1]) else "unknown"
 
     async def send_original_images(
         self, event: AstrMessageEvent, images: list[Image], image_send_mode: str,

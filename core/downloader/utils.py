@@ -115,6 +115,9 @@ def extract_size_from_headers(response) -> Optional[float]:
             except (ValueError, TypeError):
                 pass
 
+    # 206 的 Content-Length 仅反映本次分段字节数，不能把 8 KiB 样本当成整部视频。
+    if getattr(response, "status", 0) == 206:
+        return None
     content_length = response.headers.get("Content-Length")
     if content_length:
         try:
