@@ -73,6 +73,9 @@ class ParseTrace(Activity):
         self.interested = False
         self.status = "skip"
         self.target = "parsers"
+        self.send_issue = ""
+        self.send_advice = ""
+        self.send_target = "message.packing.mode"
         self.started = False
         self.phase = "接收消息"
         self.outcome = "处理完成"
@@ -114,6 +117,8 @@ class ParseTrace(Activity):
         )
         if errors == len(items):
             status = [f"解析失败 {errors}/{len(items)}"]
+        elif failed_sends:
+            status = [f"已解析 {len(items) - errors}/{len(items)}，部分内容已发送"]
         else:
             status = [f"解析成功 {len(items) - errors}/{len(items)}"]
         if limited:
@@ -121,7 +126,7 @@ class ParseTrace(Activity):
         if skipped:
             status.append(f"跳过媒体 {skipped} 项")
         if failed_sends:
-            status.append(f"发送失败 {failed_sends} 项")
+            status.append(self.send_issue or f"发送失败 {failed_sends} 项")
         else:
             status.append("已发送失败提示" if errors == len(items) else "已发送结果")
         self.outcome = "，".join(status)
@@ -130,7 +135,7 @@ class ParseTrace(Activity):
         if errors or limited or skipped or failed_sends:
             self.status = "error" if errors == len(items) or failed_sends else "warning"
             if failed_sends:
-                advice, self.target = "请确认协议端支持当前发送格式", "message.packing.mode"
+                advice, self.target = self.send_advice or "请确认协议端支持当前发送格式", self.send_target
             elif errors:
                 item = next(item for item in items if item.get("error"))
                 advice, self.target = failure_advice(item["error"], item.get("parser_name", ""))

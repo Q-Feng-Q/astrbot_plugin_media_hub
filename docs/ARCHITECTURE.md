@@ -204,7 +204,11 @@ V2EX 的 `likes` 表示感谢数。匿名回复接口按楼层返回，分页参
 
 `message.packing.thresholds.image_count`、`video_count`、`node_count` 均为非负整数。阈值为 `0` 时表示不按该项触发聚合。
 
-`message.media_display.video_send_mode` 默认为文件。构建节点时以 `Video` 统计视频数量，并在 `LinkBuildMeta.video_attachments` 关联本地视频的 `File`。发送策略确定后，逐条发送优先使用文件，OneBot 合并转发内保留视频。只有直链或协议端明确拒绝文件时使用视频消息。超时或回执不确定时不重发。
+`message.media_display.video_send_mode` 默认为文件。`LinkBuildMeta.video_attachments` 关联本地视频的 `File`，`video_delivery` 记录每个视频的大小和可选的公开来源。组装转发节点时保留原组件身份，逐条发送和转发被拒后的补发共用同一套格式选择逻辑。
+
+`message.media_display.forward_video_limit_mb` 默认为 50。达到该值的视频不参与条件聚合计数，单独按用户选择的格式发送。填 0 关闭拆分。`download.large_video_threshold_mb` 仍独立决定整条作品是否逐条发送。仅在协议端明确拒绝且路径不可读时，小红书本地视频可使用经过域名和请求条件检查的公开 CDN 来源。
+
+`download.onebot_video_timeout_seconds` 默认 90 秒，填 0 由适配器控制。发送器按请求记录最终结果，明确拒绝后只统计补发子项。回执不明时停止重试。部分送达时向会话提示一次，调试标记与面板记录均显示未送达的类型和数量。整批未送达时抛出 `MessageDeliveryError`，上层仅展示脱敏后的分类。
 
 `message.quote_user_message` 控制非聚合发送时文本元数据节点是否引用对应的用户消息。媒体节点、热评节点、翻译节点和消息集合不引用用户消息。
 

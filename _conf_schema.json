@@ -737,8 +737,18 @@
                         "condition": {
                             "video_cover_only": false
                         },
-                        "hint": "默认以作品标题命名并发送视频文件。没有本地文件或协议端明确拒绝附件时改发可播放视频。合并转发中直接嵌入视频。",
+                        "hint": "单发和转发被明确拒绝后的补发优先使用此格式。没有本地文件时发送可播放视频。超时或回执不明时不重复发送。",
                         "default": "文件"
+                    },
+                    "forward_video_limit_mb": {
+                        "description": "合并转发中视频单发阈值（MB）",
+                        "type": "float",
+                        "hint": "合并转发时，达到此大小的视频按单发格式另发，正文和评论仍可合并。填 0 可取消此拆分。下载设置中的大视频阈值仍对整条作品生效。",
+                        "condition": {
+                            "video_cover_only": false
+                        },
+                        "default": 50.0,
+                        "min": 0
                     },
                     "audio_send_mode": {
                         "description": "音频发送方式",
@@ -2115,10 +2125,20 @@
                     "show_details": true
                 }
             },
+            "onebot_video_timeout_seconds": {
+                "description": "OneBot 视频发送等待上限（秒）",
+                "type": "int",
+                "hint": "仅限制包含视频或视频文件的单次 OneBot 发送。填 0 沿用适配器超时。超时后无法判断是否已送达，不自动重发。",
+                "condition": {
+                    "show_details": true
+                },
+                "default": 90,
+                "min": 0
+            },
             "large_video_threshold_mb": {
                 "description": "大视频阈值（MB）",
                 "type": "float",
-                "hint": "超过阈值的普通视频单独发送，不放入消息集合；有效上限 100 MB，填 0 不限制。",
+                "hint": "超过此大小时整条作品逐条发送。有效上限 100 MB，填 0 关闭。消息设置中的视频单发阈值仍独立生效。",
                 "default": 100.0,
                 "condition": {
                     "show_details": true

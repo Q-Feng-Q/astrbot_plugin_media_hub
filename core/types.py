@@ -11,7 +11,7 @@ class MediaMetadata(TypedDict, total=False):
     # ── 解析阶段（平台解析器产出）──────────────────────
 
     url: str
-    resolved_url: str  # 用于同一作品去重，展示仍保留原分享链接
+    resolved_url: str  # 归一化作品地址，用于去重和小红书笔记展示
     bilibili_cid: Optional[int]  # 解析时已取得的分 P 编号，供字幕复用
     title: str
     author_name: str
@@ -117,6 +117,12 @@ class MediaMetadata(TypedDict, total=False):
     file_token_urls: List[Optional[str]]
 
 
+class VideoDelivery(NamedTuple):
+    """视频节点对应的大小和仅供协议端读取的备用媒体地址。"""
+    size_mb: float = 0.0
+    backup_url: str = ""
+
+
 class LinkBuildMeta(TypedDict):
     """node_builder 为每条链接构建的辅助元数据，用于发送阶段。"""
     metadata_index: int
@@ -127,6 +133,7 @@ class LinkBuildMeta(TypedDict):
     is_normal: bool
     video_files: List[str]
     video_attachments: Dict[int, Any]
+    video_delivery: Dict[int, VideoDelivery]
     temp_files: List[str]
     metadata_text_node: Optional[Any]
     preserve_order: bool

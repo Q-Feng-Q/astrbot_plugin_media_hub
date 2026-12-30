@@ -2,24 +2,26 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
 from astrbot.api.event import AstrMessageEvent
-from astrbot.api.message_components import File, Nodes, Plain, Image, Node, Record, Reply
+from astrbot.api.message_components import File, Nodes, Plain, Image, Node, Record, Reply, Video
 
 from ..logger import logger
 
 from ..constants import Config
 from ..message_text import MAX_MESSAGE_TEXT_LENGTH, split_message_text
 from ..storage.original_images import OriginalImages
-from ..types import LinkBuildMeta
+from ..types import LinkBuildMeta, VideoDelivery
 from .node_builder import is_pure_image_gallery, summarize_node_counts
 from .shared_images import SharedImageDelivery
 
 if TYPE_CHECKING:
     from ..config_manager import AggregationConfig
+    from ..diagnostics import ParseTrace
 
 
 # NapCat 的 OneBot WebSocket 客户端和服务端接收上限为 50 MiB，预留 JSON 封装空间。
@@ -28,6 +30,77 @@ _ONEBOT_IMAGE_BATCH_BYTES = 48 * 1024 * 1024
 
 class MessageDeliveryError(RuntimeError):
     """预期发送的内容全部失败。"""
+
+
+def _response_text(error: Exception) -> str:
+    return str(getattr(error, "result", None) or error).casefold()
+
+
+def _unconfirmed(error: Exception) -> bool:
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError, ConnectionError)):
+        return True
+    response = getattr(error, "result", None)
+    if isinstance(response, dict) and (
+        response.get("status") == "async" or response.get("retcode") in (1, "1")
+    ):
+        return True
+    text = _response_text(error)
+    return type(error).__name__ == "NetworkError" or any(
+        word in text for word in ("timeout", "timed out", "超时", "未取得消息编号", "connection reset", "连接断开")
+    )
+
+
+def _path_error(error: Exception) -> bool:
+    text = _response_text(error)
+    return any(word in text for word in (
+        "enoent", "eacces", "no such file", "file not found",
+        "文件不存在", "文件路径不存在", "路径不存在", "无法读取", "无权读取", "找不到文件",
+    ))
+
+
+@dataclass
+class _Delivery:
+    """一次发送共享同一份结果。只有最终尝试计数，补发按实际子项计数。"""
+
+    trace: Optional["ParseTrace"] = None
+    timeout: float = 0
+    prefer_file: bool = True
+    attachments: dict[int, File] = field(default_factory=dict)
+    videos: dict[int, VideoDelivery] = field(default_factory=dict)
+    succeeded: int = 0
+    errors: list[tuple[str, Exception]] = field(default_factory=list)
+
+    def step(self, phase: str, detail: str) -> None:
+        if self.trace is not None and len(self.trace.steps) < 32:
+            self.trace.step(phase, detail)
+
+    def fail(self, kind: str, error: Exception) -> None:
+        self.errors.append((kind, error))
+        reason = "未确认送达" if _unconfirmed(error) else "发送失败"
+        code = getattr(error, "result", None)
+        code = code.get("retcode") if isinstance(code, dict) else None
+        detail = kind + (f" · 协议返回码 {code}" if isinstance(code, int) else "")
+        self.step(reason, detail)
+        logger.warning(f"{detail} · {reason}（{type(error).__name__}）")
+
+    def describe_errors(self) -> tuple[str, str]:
+        """调试结束标记只显示数量，建议留在普通提示和面板的排查步骤。"""
+        unknown = sum(_unconfirmed(error) for _, error in self.errors)
+        failed = len(self.errors) - unknown
+        types = "、".join(dict.fromkeys(kind for kind, _ in self.errors))
+        counts = []
+        if failed:
+            counts.append(f"发送失败 {failed} 项")
+        if unknown:
+            counts.append(f"未确认送达 {unknown} 项")
+        advice = []
+        if unknown:
+            advice.append("未收到确定回执，为避免重复未重发")
+        if any(_path_error(error) for _, error in self.errors):
+            advice.append("请检查协议端能否读取共享目录或媒体中转地址")
+        elif failed and "视频" in types:
+            advice.append("请检查文件大小、发送权限和媒体中转设置")
+        return f"{types}：" + "，".join(counts), "。".join(advice)
 
 
 class MessageSender:
@@ -157,7 +230,11 @@ class MessageSender:
                     content[0].text, max_length=max_length
                 )
             ]
-        return [Node(name=sender_name, uin=str(sender_id), content=content)]
+        # Node 构造时会浅拷贝组件，导致协议端拒绝后无法按视频身份找到对应文件。
+        # 与分批组装转发时一致，保留原组件（同一路径也可能对应不同作品名）。
+        node = Node(name=sender_name, uin=str(sender_id), content=[])
+        node.content.extend(content)
+        return [node]
 
     @staticmethod
     def _image_from_reference(reference: str) -> Image:
@@ -238,119 +315,144 @@ class MessageSender:
     @staticmethod
     def _explicitly_rejected(error: Exception) -> bool:
         """只有明确拒绝才补发。网络超时或回执丢失时，消息可能已经送达。"""
-        if isinstance(error, (TimeoutError, ConnectionError)):
+        if _unconfirmed(error):
             return False
         response = getattr(error, "result", None)
-        reason = str(response or error).lower()
-        if any(word in reason for word in ("timeout", "timed out", "超时", "未取得消息编号")):
-            return False
         if isinstance(response, dict):
-            if response.get("status") == "async" or response.get("retcode") in (1, "1"):
-                return False
             return response.get("status") == "failed" or response.get("retcode") not in (None, 0, "0")
         return isinstance(error, NotImplementedError) or type(error).__name__ == "ActionFailed"
 
+    async def _post(self, event, packet: list, tokens: list[str], timeout: float = 0) -> None:
+        if tokens:
+            request = self._send_indexed(event, packet, tokens)
+        else:
+            request = event.send(event.chain_result(packet))
+        if timeout:
+            await asyncio.wait_for(request, timeout)
+        else:
+            await request
+
+    async def _send_video(self, event, video: Video, report: _Delivery) -> None:
+        """单发与被拒后的补发共用策略。没有明确拒绝时绝不切换格式重试。"""
+        attachment = report.attachments.get(id(video))
+        info = report.videos.get(id(video), VideoDelivery())
+        attempts = [("视频", video)]
+        if attachment is not None:
+            if report.prefer_file:
+                attempts.insert(0, ("视频文件", attachment))
+            elif event.get_platform_name() == "aiocqhttp":
+                attempts.append(("视频文件", attachment))
+        # 仅在本地路径被明确拒绝时使用公开 CDN，避免两种组件反复提交同一路径。
+        backup = info.backup_url if event.get_platform_name() == "aiocqhttp" else ""
+        while attempts:
+            kind, part = attempts.pop(0)
+            report.step("发送视频", f"{kind} · {info.size_mb:.1f} MB" if info.size_mb else kind)
+            try:
+                await self._post(event, [part], [], report.timeout)
+            except Exception as exc:
+                if self._explicitly_rejected(exc):
+                    if backup and _path_error(exc):
+                        attempts = [("视频直连", Video.fromURL(backup))]
+                        backup = ""
+                    if attempts:
+                        report.step("切换发送方式", f"{kind}被明确拒绝，改发{attempts[0][0]}")
+                        logger.info(f"协议端拒绝{kind}，改发{attempts[0][0]}")
+                        continue
+                report.fail(kind, exc)
+                return
+            report.succeeded += 1
+            return
+
     async def _send_rejected_packet(
-        self, event: AstrMessageEvent, forward: Nodes, prepared_tokens: Optional[dict[int, str]] = None,
-    ) -> Optional[Exception]:
-        """只补发被明确拒绝的那一批，保留图集分组，不重复之前成功的批次。"""
+        self, event: AstrMessageEvent, forward: Nodes, report: _Delivery,
+        prepared_tokens: Optional[dict[int, str]] = None,
+    ) -> None:
+        """只补发被明确拒绝的一批，原图索引、附件和失败计数延续到子项。"""
         logger.warning("协议端拒绝合并转发，本批改为逐条发送")
-        errors = []
+        report.step("逐条补发", f"协议端拒绝转发，本批 {len(forward.nodes)} 项")
         for node in forward.nodes:
             tokens = [prepared_tokens[id(part)] for part in node.content if prepared_tokens and id(part) in prepared_tokens]
             if tokens:
-                # 这里的图片已完成分批和编码，无需重新读取。按逐条回执登记原图。
                 try:
                     await self._send_indexed(event, node.content, list(dict.fromkeys(tokens)))
                 except Exception as exc:
-                    errors.append(exc)
+                    report.fail("图片", exc)
+                else:
+                    report.succeeded += 1
                 continue
-            error = await self._try_send_content(event, node.content)
-            if error is not None:
-                errors.append(error)
-        if errors and len(errors) == len(forward.nodes):
-            return errors[0]
-        if errors:
-            await self._finish_best_effort_delivery(
-                event, label="逐条补发", expected=len(forward.nodes),
-                succeeded=len(forward.nodes) - len(errors), errors=errors,
-            )
-        return None
+            await self._deliver(event, node.content, report)
 
-    async def _try_send_content(
-        self,
-        event: AstrMessageEvent,
-        content: List[Any],
-        *,
-        quote_message_id: str = "",
-    ) -> Optional[Exception]:
-        """按批发送，引用只附在首批，已送达的批次不重试。"""
-        async def send(packet: list, tokens: list[str]) -> None:
-            if tokens:
-                await self._send_indexed(event, packet, tokens)
-            else:
-                await event.send(event.chain_result(packet))
-
+    async def _deliver(
+        self, event: AstrMessageEvent, content: list, report: _Delivery, quote_message_id: str = "",
+    ) -> None:
+        if len(content) == 1 and isinstance(content[0], Video):
+            await self._send_video(event, content[0], report)
+            return
+        forward = isinstance(content[0], Nodes)
         if self.shared_images is not None and event.get_platform_name() == "aiocqhttp":
-            receipt, = await asyncio.gather(
-                self.shared_images.send(event, content, quote_message_id), return_exceptions=True,
-            )
-            if isinstance(receipt, asyncio.CancelledError):
-                raise receipt
-            if isinstance(receipt, Exception):
-                if isinstance(content[0], Nodes) and self._explicitly_rejected(receipt):
-                    return await self._send_rejected_packet(event, content[0])
-                return receipt
+            try:
+                receipt = await self.shared_images.send(event, content, quote_message_id)
+            except Exception as exc:
+                if forward and self._explicitly_rejected(exc):
+                    await self._send_rejected_packet(event, content[0], report)
+                else:
+                    report.fail("合并转发" if forward else "图片", exc)
+                return
             if receipt is not None:
                 tokens = self._tokens_in(content) if self.page_tokens else []
                 if tokens:
                     await self._bind_originals(receipt, tokens)
-                return None
+                report.succeeded += 1
+                return
 
-        errors = []
-        succeeded = 0
-        prepared_tokens = {} if self.page_tokens and isinstance(content[0], Nodes) else None
-        async for packet, tokens in self._delivery_batches(event, content, prepared_tokens=prepared_tokens):
-            if quote_message_id:
+        prepared = {} if self.page_tokens and forward else None
+        async for packet, tokens in self._delivery_batches(event, content, prepared_tokens=prepared):
+            if quote_message_id and not forward:
                 packet = [Reply(id=quote_message_id), *packet]
                 quote_message_id = ""
-            result, = await asyncio.gather(send(packet, tokens), return_exceptions=True)
-            if isinstance(result, asyncio.CancelledError):
-                raise result
-            if isinstance(result, Exception) and isinstance(packet[0], Nodes) and self._explicitly_rejected(result):
-                result = await self._send_rejected_packet(event, packet[0], prepared_tokens)
-            if isinstance(result, Exception):
-                errors.append(result)
+            has_video = forward and any(isinstance(c, Video) for n in packet[0].nodes for c in n.content)
+            try:
+                await self._post(event, packet, tokens, report.timeout if has_video else 0)
+            except Exception as exc:
+                if forward and self._explicitly_rejected(exc):
+                    await self._send_rejected_packet(event, packet[0], report, prepared)
+                else:
+                    kind = "含视频的合并转发" if has_video else "合并转发" if forward else {
+                        Image: "图片", File: "文件", Record: "音频", Plain: "文本",
+                    }.get(type(content[0]), "消息")
+                    report.fail(kind, exc)
             else:
-                succeeded += 1
-        if errors and not succeeded:
-            return errors[0]
-        if errors:
-            await self._finish_best_effort_delivery(
-                event, label="图片分批", expected=succeeded + len(errors), succeeded=succeeded, errors=errors,
-            )
-        return None
+                report.succeeded += 1
 
-    async def _finish_best_effort_delivery(
-        self,
-        event: AstrMessageEvent,
-        *,
-        label: str,
-        expected: int,
-        succeeded: int,
-        errors: list[Exception],
-    ) -> None:
-        if expected <= 0 or not errors:
+    async def _try_send_content(
+        self, event: AstrMessageEvent, content: List[Any], *, quote_message_id: str = "",
+    ) -> Optional[Exception]:
+        """发送单条辅助消息，将分批或补发中的错误传回调用方。"""
+        report = _Delivery()
+        await self._deliver(event, content, report, quote_message_id)
+        return report.errors[0][1] if report.errors else None
+
+    async def _finish_delivery(self, event: AstrMessageEvent, report: _Delivery) -> None:
+        if not report.errors:
             return
-        if succeeded <= 0:
-            raise MessageDeliveryError(
-                f"{label}全部发送失败（{len(errors)}项）"
-            ) from errors[0]
-        result = await self._try_send_content(
-            event, [Plain(f"{label}有 {len(errors)} 项发送失败，其余内容已发送。")]
-        )
-        if result is not None:
-            logger.warning(f"发送部分失败提示失败: {result}")
+        issue, advice = report.describe_errors()
+        summary = issue + (f"。{advice}" if advice else "")
+        if report.trace is not None:
+            report.trace.send_issue = issue
+            report.trace.send_advice = advice
+            if any(_path_error(error) for _, error in report.errors):
+                report.trace.send_target = "media_relay.enable"
+            elif event.get_platform_name() == "aiocqhttp" and any(
+                _unconfirmed(error) and "视频" in kind for kind, error in report.errors
+            ):
+                report.trace.send_target = "download.onebot_video_timeout_seconds"
+        if not report.succeeded:
+            raise MessageDeliveryError(summary) from report.errors[0][1]
+        # 补发失败只提示一次，提示本身不计作作品发送成功。
+        try:
+            await self._post(event, [Plain(f"部分内容已发送。{summary}。")], [], timeout=10)
+        except Exception as exc:
+            logger.warning(f"部分发送失败的提示未送达（{type(exc).__name__}）")
 
     def get_sender_info(self, event: AstrMessageEvent) -> tuple:
         """获取发送者信息
@@ -399,41 +501,41 @@ class MessageSender:
         video_send_mode: str = "文件",
         image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL,
         quote_message_id: str = "",
+        forward_video_limit_mb: float = Config.FORWARD_VIDEO_LIMIT_MB,
+        onebot_video_timeout_seconds: float = Config.ONEBOT_VIDEO_TIMEOUT_SECONDS,
+        trace: Optional["ParseTrace"] = None,
     ) -> int:
-        """按相邻链接的有效策略分组，保持消息顺序，译文紧跟对应的原文。"""
+        """按相邻链接的有效策略分组，补发的子项与正常单发共用回执统计。"""
         onebot = event.get_platform_name() == "aiocqhttp"
-        errors: list[Exception] = []
-        succeeded = 0
+        report = _Delivery(
+            trace=trace, timeout=onebot_video_timeout_seconds if onebot else 0,
+            prefer_file=video_send_mode == "文件",
+        )
+        for link in links:
+            report.attachments.update(link.get("video_attachments", {}))
+            report.videos.update(link.get("video_delivery", {}))
+        separate_videos = {
+            key for key, info in report.videos.items()
+            if 0 < forward_video_limit_mb <= info.size_mb
+        }
 
         def policy(link: LinkBuildMeta) -> Optional[str]:
             if not onebot or link["is_large_media"]:
                 return None
             return aggregation.mode_for(link["platform"])
 
-        async def deliver(content: list, quote: str = "", attachment: Optional[File] = None) -> None:
-            nonlocal succeeded
-            if attachment is not None:
-                error = await self._try_send_content(event, [attachment])
-                if error is not None and self._explicitly_rejected(error):
-                    logger.warning("协议端拒绝视频文件，改为发送可播放视频")
-                    error = await self._try_send_content(event, content)
-            else:
-                error = await self._try_send_content(event, content, quote_message_id=quote)
-            if error is None:
-                succeeded += 1
-            else:
-                errors.append(error)
-                logger.warning(f"解析结果发送失败：{type(error).__name__}")
-
         for mode, run in groupby(links, key=policy):
             group = list(run)
-            counts = summarize_node_counts(
-                [nodes for link in group for nodes in (link["link_nodes"], link["translations"])]
-            )
+            counts = summarize_node_counts([
+                [part for part in nodes if id(part) not in separate_videos]
+                for link in group for nodes in (link["link_nodes"], link["translations"])
+            ])
             merge = mode is not None and aggregation.should_aggregate_nodes(mode=mode, **counts)
             logger.debug(f"发送 {len(group)} 条解析结果，合并={merge}，节点={counts}")
             forward_nodes = []
             standalone = []
+            split_video = False
+            body_quote = ""
             if merge:
                 name, sender_id = self.get_sender_info(event)
             for link in group:
@@ -442,43 +544,44 @@ class MessageSender:
                 )
                 contents.extend(self._message_contents(link["translations"], True, image_send_mode))
                 for content in contents:
+                    part = content[0]
                     if not merge:
                         quote = quote_message_id if any(node is link["metadata_text_node"] for node in content) else ""
-                        attachment = (
-                            link.get("video_attachments", {}).get(id(content[0]))
-                            if video_send_mode == "文件" else None
-                        )
-                        await deliver(content, quote, attachment)
-                    elif isinstance(content[0], (Record, File)):
-                        # 音频、文件在 OneBot 合并转发内不可靠。
+                        await self._deliver(event, content, report, quote)
+                        continue
+                    if isinstance(part, (Record, File)):
+                        standalone.append(content)
+                    elif isinstance(part, Video) and id(part) in separate_videos:
+                        split_video = True
+                        size = report.videos[id(part)].size_mb
+                        report.step("视频单发", f"{size:.1f} MB 达到转发拆分阈值")
                         standalone.append(content)
                     else:
+                        if part is link["metadata_text_node"]:
+                            body_quote = quote_message_id
                         forward_nodes.extend(self._build_forward_nodes(
                             content, name, sender_id, aggregation.forward_text_length,
                         ))
-            if forward_nodes:
-                await deliver([Nodes(forward_nodes)])
+            if (split_video and len(forward_nodes) == 1 and len(forward_nodes[0].content) == 1
+                    and isinstance(forward_nodes[0].content[0], Plain)):
+                # 拆出大视频后只剩一段文字时直接发送，避免再次构造单节点转发。
+                await self._deliver(event, forward_nodes[0].content, report, body_quote)
+            elif forward_nodes:
+                await self._deliver(event, [Nodes(forward_nodes)], report)
             for content in standalone:
-                await deliver(content)
+                await self._deliver(event, content, report)
 
-        await self._finish_best_effort_delivery(
-            event, label="解析结果", expected=succeeded + len(errors), succeeded=succeeded, errors=errors,
-        )
-        return len(errors)
+        await self._finish_delivery(event, report)
+        return len(report.errors)
 
     async def send_original_images(
         self, event: AstrMessageEvent, images: list[Image], image_send_mode: str,
     ) -> None:
         """取回原图时只使用图片分组设置，不套用平台解析策略。"""
-        contents = self._message_contents(images, False, image_send_mode)
-        errors = []
-        for content in contents:
-            error = await self._try_send_content(event, content)
-            if error is not None:
-                errors.append(error)
-        await self._finish_best_effort_delivery(
-            event, label="原图", expected=len(contents), succeeded=len(contents) - len(errors), errors=errors,
-        )
+        report = _Delivery()
+        for content in self._message_contents(images, False, image_send_mode):
+            await self._deliver(event, content, report)
+        await self._finish_delivery(event, report)
 
     async def send_zip_result(
         self,

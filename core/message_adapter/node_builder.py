@@ -3,6 +3,7 @@
 import os
 import re
 from typing import Dict, List, Optional, Union
+from urllib.parse import parse_qsl, urlsplit
 
 from astrbot.api.message_components import File, Image, Plain, Record, Video
 
@@ -11,9 +12,9 @@ from ..logger import logger
 from ..downloader.utils import strip_media_prefixes
 from ..message_text import split_message_text
 from ..metadata_state import largest_size_limited_video_mb, refresh_media_state
-from ..metadata_visibility import text_metadata_field_enabled
+from ..metadata_visibility import display_url, text_metadata_field_enabled
 from ..translation.repository_summary import format_repository_summary
-from ..types import BuildAllNodesResult, LinkBuildMeta, MediaMetadata
+from ..types import BuildAllNodesResult, LinkBuildMeta, MediaMetadata, VideoDelivery
 
 
 TEXT_SECTION_SEPARATOR = "-------------------------------------"
@@ -364,7 +365,7 @@ def build_text_node(
 
     _append_media_status(text_parts, metadata, max_video_size_mb)
 
-    url = str(metadata.get("url") or metadata.get("source_url") or "").strip()
+    url = display_url(metadata)
     if url and (
         (enable_text_metadata and text_metadata_field_enabled(metadata, "original_link"))
         or (not enable_text_metadata and text_parts)
@@ -473,6 +474,25 @@ def build_translation_node(
     return Plain("\n".join(text_parts))
 
 
+def _public_video_backup(metadata: MediaMetadata, url: str) -> str:
+    """只允许公开的小红书 HTTPS 视频源，不向协议端传递请求头或笔记分享地址。"""
+    if (metadata.get("platform") != "xiaohongshu" or metadata.get("video_decryption_keys")
+            or metadata.get("video_force_download") or metadata.get("use_video_proxy")
+            or any(key.lower() in {"authorization", "cookie"} for key in metadata.get("video_headers") or {})):
+        return ""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if any(key.lower() in {"xsec_token", "share_id", "wechatwid"} for key, _ in parse_qsl(parsed.query)):
+            return ""
+        if (url.startswith("https://") and parsed.netloc.lower() == host and host.endswith(".xhscdn.com")
+                and not parsed.fragment and not re.search(r"[\\\s]", url) and ".m3u8" not in url.lower()):
+            return url
+    except ValueError:
+        pass
+    return ""
+
+
 def build_media_nodes(
     metadata: MediaMetadata,
     use_local_files: bool = False,
@@ -480,6 +500,7 @@ def build_media_nodes(
     audio_send_mode: str = "文件",
     image_nodes: Optional[Dict[int, Image]] = None,
     video_attachments: Optional[Dict[int, File]] = None,
+    video_delivery: Optional[Dict[int, VideoDelivery]] = None,
 ) -> List[Union[Image, Video, Record, File]]:
     """构建媒体节点
 
@@ -490,12 +511,13 @@ def build_media_nodes(
         audio_send_mode: 音频以语音或原始文件发送。
         image_nodes: 传入时按 image_urls 下标回填成功构建的图片节点。
         video_attachments: 以视频节点身份关联对应附件，发送时按逐条或合并选择一种。
+        video_delivery: 每个视频独立计算是否应单发以及可用的备用来源。
 
     Returns:
         图片、视频、语音或音频文件节点列表。
     """
     nodes = []
-    url = metadata.get("url", "")
+    url = display_url(metadata)
 
     if metadata.get("error"):
         logger.debug(f"元数据包含解析错误，跳过媒体节点构建: {url}")
@@ -587,6 +609,19 @@ def build_media_nodes(
                 _mark_media_failure(metadata, "video", idx, "构建视频节点失败")
             else:
                 nodes.append(video)
+                if video_delivery is not None:
+                    sizes = metadata.get("video_sizes") or []
+                    size = sizes[idx] if idx < len(sizes) else None
+                    if not size and len(video_urls) == 1:
+                        size = metadata.get("largest_video_size_mb")
+                    if not size and local:
+                        try:
+                            size = os.path.getsize(path) / (1024 * 1024)
+                        except OSError:
+                            pass
+                    video_delivery[id(video)] = VideoDelivery(
+                        float(size or 0), _public_video_backup(metadata, video_url) if local and not token_url else "",
+                    )
                 if local and video_attachments is not None:
                     name = _media_file_name(
                         metadata.get("title"), os.path.splitext(path)[1] or ".mp4",
@@ -731,6 +766,7 @@ def _build_node_parts_for_link(
     audio_send_mode: str = "文件",
     interleave_images: bool = False,
     video_attachments: Optional[Dict[int, File]] = None,
+    video_delivery: Optional[Dict[int, VideoDelivery]] = None,
 ) -> tuple[
     List[Union[Plain, Image, Video, Record, File]], Optional[Plain], List[Image], List[Plain], Dict[int, Image], List[Plain], List[Plain]
 ]:
@@ -754,6 +790,7 @@ def _build_node_parts_for_link(
         audio_send_mode,
         image_nodes,
         video_attachments,
+        video_delivery,
     )
     content_nodes: List[Union[Plain, Image]] = []
     if (
@@ -870,7 +907,7 @@ def build_all_nodes(
     logger.debug(f"开始构建所有节点，元数据数量: {len(metadata_list)}")
 
     for idx, metadata in enumerate(metadata_list):
-        url = metadata.get("url", "")
+        url = display_url(metadata)
         use_local_files = metadata.get("use_local_files", False)
 
         logger.debug(
@@ -878,6 +915,7 @@ def build_all_nodes(
         )
 
         video_attachments: Dict[int, File] = {}
+        video_delivery: Dict[int, VideoDelivery] = {}
         (
             link_nodes,
             metadata_text_node,
@@ -895,6 +933,7 @@ def build_all_nodes(
             audio_send_mode,
             interleave_images,
             video_attachments,
+            video_delivery,
         )
 
         max_video_size = metadata.get("largest_video_size_mb")
@@ -950,6 +989,7 @@ def build_all_nodes(
                     is_normal=not is_large_media,
                     video_files=link_video_files,
                     video_attachments=video_attachments,
+                    video_delivery=video_delivery,
                     temp_files=link_temp_files,
                     metadata_text_node=metadata_text_node,
                     preserve_order=bool(inline_images),

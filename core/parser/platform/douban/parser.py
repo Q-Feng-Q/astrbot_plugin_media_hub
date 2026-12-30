@@ -15,7 +15,7 @@ from ....types import MediaMetadata
 from ...utils import build_content_blocks, profile_image_url
 from ..base import BaseVideoParser
 from .content import (
-    Node, clean_block_text, content_parts, first, html_comments, image_candidates,
+    Node, clean_block_text, content_parts, html_comments, image_candidates,
     images_in, json_comment, meta, parse_html, structured_data, text_of, video_url,
 )
 from .reading import parse_reading

@@ -83,6 +83,8 @@
     const {message:m,translation:t} = draft;
     const on = onPlatforms();
     if (path.startsWith("message.media_display") && !on.some(p=>outputKey("media_platforms",p.id))) return "parsers";
+    if (path === "message.media_display.forward_video_limit_mb" &&
+        !on.some(p=>p.video && outputKey("media_platforms",p.id) && effectiveMode(p.id)!==modeLabels[0])) return modePath;
     if (/^(message\.(text_metadata|hot_comments)|translation)(\.|$)/.test(path) &&
         !on.some(p=>outputKey("text_platforms",p.id))) return "parsers";
     if (path === "message.media_display.send_douyin_music" && (!enabled("douyin") || !outputKey("media_platforms","douyin"))) return "platform:douyin";
@@ -498,7 +500,8 @@
   const hints = {
     [fieldsPath]:"只显示作品实际提供的字段，AI 总结需另行启用。",
     "message.hot_comments.count":"0 关闭所有热评。各平台可单独调整。",
-    "message.media_display.video_send_mode":"合并转发中直接嵌入视频。",
+    "message.media_display.video_send_mode":"单发大视频或转发被拒后补发时，也使用这个格式。",
+    "message.media_display.forward_video_limit_mb":"达到此大小时视频单发，正文和热评仍可合并。填 0 关闭拆分。",
     "message.media_display.audio_send_mode":"音频始终单独发送。",
     "message.media_display.interleave_images":"适用于支持图文混排的文章。",
     "message.text_metadata.render_paginate":"长正文和仓库 README 截图可分页。",
@@ -506,6 +509,7 @@
     "admin.debug_chat":"在会话结果前后各发送一条带插件名的标记。",
     "trigger.auto_parse":"关闭后，需使用下方关键词触发。",
     "download.cache_dir":"仅 Docker 环境读取此路径。",
+    "download.onebot_video_timeout_seconds":"超时后不重复发送。填 0 沿用适配器的等待时间。",
     "permissions.admin_id":"管理员不受名单限制。",
     "bilibili_enhanced.use_cookie":"登录后可选择画质和管理员协助。",
     "translation.summary_categories":"选择类型后，会调用配置的模型。",
@@ -659,7 +663,7 @@
   }
   function sceneOptions(id) {
     if (["netease","ximalaya"].includes(id)) return {audio:"音频"};
-    return platform(id)?.video ? {video:"视频",gallery:"图文"} : {gallery:"图文"};
+    return platform(id)?.video ? {video:"视频",large:"大视频",gallery:"图文"} : {gallery:"图文"};
   }
   function chooseExample(id) {
     example = id;
@@ -671,7 +675,8 @@
     const {text_metadata:meta,media_display:media,packing,opening} = draft.message;
     const {translation} = draft;
     const show = key => meta.fields.includes(key);
-    const video = scene==="video", audio = scene==="audio", gallery = scene==="gallery";
+    const video = scene==="video" || scene==="large", audio = scene==="audio", gallery = scene==="gallery";
+    const size = scene==="large" ? 55.2 : 12.6;
     const text = outputKey("text_platforms",id) && !(video && outputOf(id)==="video");
     const rich = outputKey("media_platforms",id);
     const comments = text ? commentCount(id) : 0;
@@ -696,14 +701,23 @@
     if (comments) nodes.push(`<div class="bubble comments"><strong>热评 · 最多 ${escape(comments)} 条</strong><span>小雨　这期我喜欢！</span></div>`);
     const cut = packing.thresholds;
     const mode = effectiveMode(id);
-    const total = nodes.length + images + Number(hasClip);
-    const merged = mode===modeLabels[1] || (mode===modeLabels[2] &&
-      [[images,cut.image_count],[Number(hasClip),cut.video_count],[total,cut.node_count]].some(([n,t])=>t>0 && n>=t));
+    const limit = draft.download.large_video_threshold_mb;
+    const largeLink = hasClip && limit>0 && size>limit;
+    const separate = hasClip && media.forward_video_limit_mb>0 && size>=media.forward_video_limit_mb;
+    const clips = Number(hasClip && !separate);
+    const total = nodes.length + images + clips;
+    const merged = !largeLink && (mode===modeLabels[1] || (mode===modeLabels[2] &&
+      [[images,cut.image_count],[clips,cut.video_count],[total,cut.node_count]].some(([n,t])=>t>0 && n>=t)));
     function file(mark,label,info) {
       return `<div class="bubble attachment"><span>${icon(mark,21)}</span><div><strong>${label}</strong><small>${info}</small></div></div>`;
     }
-    if (hasClip) nodes.push(!merged && media.video_send_mode==="文件" ? file("file",title+".mp4","视频文件 · 12.6 MB")
-      : `<div class="bubble sample-video">${picture}<small>可播放视频 · 01:24</small></div>`);
+    let singleClip = "";
+    if (hasClip) {
+      const clip = (!merged || separate) && media.video_send_mode==="文件" ? file("file",title+".mp4",`视频文件 · ${size} MB`)
+        : `<div class="bubble sample-video">${picture}<small>可播放视频 · ${size} MB</small></div>`;
+      if (merged && separate) singleClip = clip;
+      else nodes.push(clip);
+    }
     if (images) {
       const perImage = media.image_send_mode==="逐张发送";
       const label = video ? "视频封面" : perImage ? "逐张发送" : "多图一条";
@@ -713,15 +727,16 @@
     const music = song ? file("music",media.audio_send_mode==="语音" ? ")))  32″" : audio ? title+".mp3" : "图集背景音乐.mp3",
       media.audio_send_mode==="语音" ? "单独发送语音" : "音频文件 · 单独发送") : "";
     if (!enabled(id)) return `<div class="preview-empty">${nameOf(id)}解析已关闭${action("platform:"+id,"查看平台")}</div>`;
-    if (!nodes.length && !music) return `<div class="preview-empty">当前没有可预览的内容${action("platform:"+id,"检查输出选项")}</div>`;
-    const output = merged && nodes.length ? `<div class="forward"><strong>${icon("merge",15)} 合并转发</strong>${nodes.join("")}</div>` : nodes.join("");
+    if (!nodes.length && !music && !singleClip) return `<div class="preview-empty">当前没有可预览的内容${action("platform:"+id,"检查输出选项")}</div>`;
+    const forward = merged && nodes.length && !(singleClip && nodes.length===1 && !card);
+    const output = forward ? `<div class="forward"><strong>${icon("merge",15)} 合并转发</strong>${nodes.join("")}</div>` : nodes.join("");
     const debugOn = (draft.admin.debug || until>Date.now()) && draft.admin.debug_chat;
     return `<div class="mock-head">${logo(platform(id))}<div><strong>媒体解析中枢</strong>
-       <small>${nameOf(id)} · ${mode===modeLabels[2]?"按条件 · ":""}${merged && nodes.length?"合并转发":"逐条发送"}</small></div></div>
+       <small>${nameOf(id)} · ${mode===modeLabels[2]?"按条件 · ":""}${forward ? (singleClip?"合并转发，视频单发":"合并转发") : "逐条发送"}</small></div></div>
       ${debugOn?'<small>【媒体解析中枢】#a13f02 开始</small>':""}
       ${draft.message.quote_user_message?'<small>↪ 引用原消息</small>':""}
       ${opening.enable && opening.content?`<div class="bubble">${escape(opening.content.slice(0,88))}</div>`:""}
-      ${output}${music}
+      ${output}${singleClip}${music}
       ${debugOn?'<small>【媒体解析中枢】#a13f02 结束</small>':""}`;
   }
   function previewMarkup() {

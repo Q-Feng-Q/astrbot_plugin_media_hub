@@ -651,18 +651,16 @@ class XiaohongshuParser(BaseVideoParser):
         Raises:
             RuntimeError: 当解析失败时
         """
-        logger.debug(f"[{self.name}] parse: 开始解析 {url}")
+        logger.debug(f"[{self.name}] 开始解析笔记")
         async with self.semaphore:
             full_url = url if url.lower().startswith(("http://", "https://")) else f"https://{url}"
             host = urlparse(full_url).hostname or ""
             if any(self._host_matches(host, domain) for domain in XHS_SHORT_LINK_DOMAINS):
                 full_url = await self._get_redirect_url(session, full_url)
-                logger.debug(f"[{self.name}] parse: 短链展开 {url} -> {full_url}")
+                logger.debug(f"[{self.name}] 已展开短链")
 
             if is_live_url(full_url) or is_live_url(url):
-                logger.debug(
-                    f"[{self.name}] parse: 检测到直播域名链接，跳过解析 {url} -> {full_url}"
-                )
+                logger.debug(f"[{self.name}] 直播链接跳过解析")
                 raise SkipParse("直播域名链接不解析")
 
             original_page_url = self._clean_share_url(full_url)
@@ -677,7 +675,7 @@ class XiaohongshuParser(BaseVideoParser):
             selected_page_url = ""
             for candidate_url in candidate_urls:
                 try:
-                    logger.debug(f"[{self.name}] parse: 获取页面内容 {candidate_url}")
+                    logger.debug(f"[{self.name}] 获取笔记页面")
                     html, final_page_url = await self._fetch_page(session, candidate_url)
                     initial_state = self._extract_initial_state(html)
                     candidate_note = self._parse_note_data(
@@ -703,12 +701,10 @@ class XiaohongshuParser(BaseVideoParser):
                     raise
                 except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, TypeError, ValueError) as exc:
                     last_error = exc
-                    logger.debug(
-                        f"[{self.name}] 页面解析失败，尝试回退: {candidate_url}: {exc}"
-                    )
+                    logger.debug(f"[{self.name}] 页面解析失败，尝试回退（{type(exc).__name__}）")
 
             if note_data is None:
-                raise RuntimeError(f"无法获取小红书作品信息: {url}") from last_error
+                raise RuntimeError("无法获取小红书作品信息，请检查作品状态或重新分享。") from last_error
 
             full_url = selected_page_url
             logger.debug(f"[{self.name}] parse: 笔记数据提取成功")
@@ -732,7 +728,8 @@ class XiaohongshuParser(BaseVideoParser):
 
             resolved_url = f"https://www.xiaohongshu.com/explore/{self._extract_note_id(full_url)}"
             result = {
-                "url": full_url, "resolved_url": resolved_url,
+                # 请求仍使用完整分享凭据，聊天、卡片和归档只展示规范笔记地址。
+                "url": resolved_url, "resolved_url": resolved_url,
                 "title": title, "author": author, "desc": desc, "timestamp": publish_time,
                 "author_avatar_url": note_data.get("author_avatar_url", ""),
                 "hot_comments": hot_comments or [], "video_urls": [], "image_urls": [],

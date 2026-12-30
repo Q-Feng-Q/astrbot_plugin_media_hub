@@ -351,6 +351,7 @@ class ArchiveConfig:
 class MediaDisplayConfig:
     video_cover_only: bool = False
     video_send_mode: str = "文件"
+    forward_video_limit_mb: float = Config.FORWARD_VIDEO_LIMIT_MB
     audio_send_mode: str = "文件"
     image_send_mode: str = Config.IMAGE_SEND_MODE_ORIGINAL
     interleave_images: bool = True
@@ -488,6 +489,7 @@ class DownloadConfig:
     video_duration_limit_reply: str = Config.DEFAULT_VIDEO_DURATION_LIMIT_REPLY
     max_audio_size_mb: float = 30.0
     large_video_threshold_mb: float = Config.DEFAULT_LARGE_VIDEO_THRESHOLD_MB
+    onebot_video_timeout_seconds: int = Config.ONEBOT_VIDEO_TIMEOUT_SECONDS
     cache_dir: str = ""
     cache_dir_available: bool = False
     max_concurrent_downloads: int = Config.DOWNLOAD_MANAGER_MAX_CONCURRENT
@@ -823,6 +825,9 @@ class ConfigManager:
                     else Config.IMAGE_SEND_MODE_ORIGINAL
                 ),
                 video_send_mode="视频" if media_display.get("video_send_mode") == "视频" else "文件",
+                forward_video_limit_mb=self._parse_non_negative_float(
+                    media_display.get("forward_video_limit_mb"), Config.FORWARD_VIDEO_LIMIT_MB
+                ),
                 audio_send_mode="语音" if media_display.get("audio_send_mode") == "语音" else "文件",
                 send_douyin_music=self._parse_bool(
                     media_display.get("send_douyin_music", True),
@@ -1090,6 +1095,9 @@ class ConfigManager:
                 download_raw.get("max_audio_size_mb", 30.0), 30.0
             ),
             large_video_threshold_mb=large_video_threshold_mb,
+            onebot_video_timeout_seconds=self._parse_non_negative_int(
+                download_raw.get("onebot_video_timeout_seconds"), Config.ONEBOT_VIDEO_TIMEOUT_SECONDS
+            ),
             cache_dir=cache_dir,
             cache_dir_available=cache_dir_available,
             shared_image_dir=shared_image_dir if cache_dir_available else "",

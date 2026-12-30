@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..logger import logger
+from ..metadata_visibility import display_url
 
 from ..storage.cache_marker import (
     EXPIRY_FILE_NAME,
@@ -138,7 +139,7 @@ def format_archive_metadata(
         lines.append(metadata["content_summary"])
     if metadata.get("repository_summary"):
         lines.append(format_repository_summary(metadata["repository_summary"]))
-    _append_field(lines, "原始链接", metadata.get("url") or metadata.get("source_url"))
+    _append_field(lines, "原始链接", display_url(metadata))
     _append_field(lines, "访问状态", metadata.get("access_status"))
     _append_field(lines, "访问提示", metadata.get("access_message"))
     _append_field(lines, "解析错误", metadata.get("error"))
@@ -232,6 +233,10 @@ def _build_archive_details(
         for key in safe_fields
         if metadata.get(key) not in (None, "", [], {})
     }
+    if "xiaohongshu" in (metadata.get("parser_name"), metadata.get("platform")):
+        details.pop("source_url", None)
+        if url := display_url(metadata):
+            details["url"] = url
     details["valid_video_count"] = _count_valid_media(metadata, "video")
     details["valid_image_count"] = _count_valid_media(metadata, "image")
     details["valid_audio_count"] = _count_valid_media(metadata, "audio")

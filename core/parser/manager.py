@@ -9,6 +9,7 @@ import aiohttp
 
 from ..constants import Config
 from ..logger import logger
+from ..metadata_visibility import display_url
 
 from ..types import MediaMetadata
 from .platform.base import BaseVideoParser
@@ -315,7 +316,7 @@ class ParserManager:
     ) -> MediaMetadata:
         """构造单链接解析失败结果，供后续统一展示或调试。"""
         return {
-            "url": url,
+            "url": display_url({"parser_name": parser.name, "url": url}),
             "source_url": url,
             "error": error,
             "video_urls": [],
@@ -407,7 +408,7 @@ class ParserManager:
                 raise result
             if isinstance(result, Exception):
                 if isinstance(result, SkipParse):
-                    logger.debug(f"跳过解析: {url}, 原因: {result}")
+                    logger.debug(f"[{parser.name}] 跳过解析: {result}")
                     continue
                 # TimeoutError 经常没有消息。空字符串会被下游误判为成功。
                 if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
@@ -429,11 +430,11 @@ class ParserManager:
                     "解析器返回了无效结果类型: "
                     f"{type(result).__name__}（应为 dict 或 None）"
                 )
-                logger.error(f"解析URL失败: {url}, 错误: {error}")
+                logger.error(f"[{parser.name}] 解析失败: {error}")
                 metadata_list.append(self._error_metadata(url, parser, error))
             elif not result:
                 error = "解析器返回了空元数据"
-                logger.error(f"解析URL失败: {url}, 错误: {error}")
+                logger.error(f"[{parser.name}] 解析失败: {error}")
                 metadata_list.append(self._error_metadata(url, parser, error))
             else:
                 try:
@@ -447,7 +448,7 @@ class ParserManager:
                     metadata_list.append(metadata)
                 except (TypeError, ValueError) as exc:
                     error = f"解析器返回的元数据不符合契约: {exc}"
-                    logger.error(f"解析URL失败: {url}, 错误: {error}")
+                    logger.error(f"[{parser.name}] 解析失败: {error}")
                     metadata_list.append(self._error_metadata(url, parser, error))
         logger.debug(f"解析完成，获得 {len(metadata_list)} 条元数据")
         return metadata_list

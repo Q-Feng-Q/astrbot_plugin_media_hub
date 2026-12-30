@@ -37,7 +37,7 @@ from .core.metadata_visibility import text_metadata_field_enabled
 from .core.parser.platform.steam import fetch_developer_profile
 from .core.message_adapter.body_links import collect_body_links
 from .core.message_adapter.rich_card import build_card_content, comment_node_blocks, text_card_blocks
-from .core.message_adapter.sender import MessageSender
+from .core.message_adapter.sender import MessageDeliveryError, MessageSender
 from .core.message_adapter.shared_images import SharedImageDelivery
 from .core.message_adapter.node_builder import (
     build_all_nodes,
@@ -73,7 +73,7 @@ if _plugin_directory.parent.name in {"plugins", "reserved_plugins"}:
     "astrbot_plugin_media_hub",
     "Q-Feng-Q",
     "聚合解析平台分享内容，发送视频、音频、图片与文本",
-    "1.20.0",
+    "1.20.1",
 )
 class VideoParserPlugin(Star):
     def __init__(self, context: Context, config: dict):
@@ -424,7 +424,7 @@ class VideoParserPlugin(Star):
                 filtered.append((link, parser))
             elif cfg.admin.debug_active:
                 self.logger.debug(
-                    f"控制器 {parser_name} 的文本元数据和富媒体均关闭，跳过链接: {link}"
+                    f"控制器 {parser_name} 的文本元数据和富媒体均关闭，跳过链接"
                 )
         return filtered
 
@@ -905,7 +905,7 @@ class VideoParserPlugin(Star):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.logger.warning(f"发送开场语失败: {link}, 错误: {exc}")
+            self.logger.warning(f"发送开场语失败: {link}（{type(exc).__name__}）")
             return False
         if self.config_manager.admin.debug_active:
             self.logger.debug(f"已为解析链接发送开场语: {link}")
@@ -1118,8 +1118,18 @@ class VideoParserPlugin(Star):
                 video_send_mode=cfg.message.media_display.video_send_mode,
                 image_send_mode=cfg.message.media_display.image_send_mode,
                 quote_message_id=quote_source_message_id if settings.quote_user_message else "",
+                forward_video_limit_mb=cfg.message.media_display.forward_video_limit_mb,
+                onebot_video_timeout_seconds=cfg.download.onebot_video_timeout_seconds,
+                trace=trace,
             )
             trace.delivery_status(processed_metadata_list, failed_sends)
+        except MessageDeliveryError as exc:
+            trace.status, trace.target = "error", trace.send_target
+            trace.outcome = str(exc)
+            try:
+                await asyncio.wait_for(event.send(event.plain_result(f"未能确认解析结果送达。{exc}。")), 10)
+            except Exception as notify_error:
+                self.logger.warning(f"发送失败提示失败（{type(notify_error).__name__}）")
         except ArchiveSizeLimitError as exc:
             trace.status, trace.target = "error", "message.archive.max_total_size_mb"
             trace.outcome = "归档大小超限"
@@ -1442,7 +1452,7 @@ class VideoParserPlugin(Star):
         if blocked_links and cfg.admin.debug_active:
             for blocked in blocked_links:
                 self.logger.debug(
-                    f"解析频率限制跳过链接: {blocked.link}, "
+                    "解析频率限制跳过链接，"
                     f"解析器={blocked.parser_name}, 原因={blocked.reason}"
                 )
         if not links_with_parser:
@@ -1466,7 +1476,7 @@ class VideoParserPlugin(Star):
         try:
             if not zip_requested and links_with_parser:
                 await self._send_opening_message(
-                    event, cfg.message.opening.content, links_with_parser[0][0],
+                    event, cfg.message.opening.content, links_with_parser[0][1].name,
                 )
 
             if cfg.admin.debug_active:
