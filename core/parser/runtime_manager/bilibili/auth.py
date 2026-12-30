@@ -199,6 +199,17 @@ class BilibiliAuthRuntime:
             return "configured", self._configured_cookie
         return "", ""
 
+    async def check_login(self, session: aiohttp.ClientSession) -> str:
+        """只读验证当前凭据，不触发扫码、清除或写入运行时 Cookie。"""
+        async with self._credential_lock:
+            _, cookie = self._active_cookie()
+        if not cookie:
+            return "missing"
+        valid = await self._validate_cookie(session, cookie)
+        if valid is None:
+            return "unknown"
+        return "valid" if valid else "invalid"
+
     async def _validate_cookie(
         self, session: aiohttp.ClientSession, cookie_header: str
     ) -> Optional[bool]:
@@ -211,7 +222,8 @@ class BilibiliAuthRuntime:
         }
         try:
             async with session.get(
-                self.NAV_URL, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
+                self.NAV_URL, headers=headers, timeout=aiohttp.ClientTimeout(total=10),
+                allow_redirects=False,
             ) as resp:
                 if resp.content_type != "application/json":
                     return None

@@ -43,9 +43,11 @@ class TikTokParser(BaseVideoParser):
     """TikTok 解析器实现。"""
 
     def __init__(
-        self, use_proxy: bool = False, proxy_url: str = None, hot_comment_count: int = 0
+        self, use_proxy: bool = False, proxy_url: str = None, hot_comment_count: int = 0,
+        *, allow_curl: bool = True,
     ) -> None:
         super().__init__("tiktok")
+        self.allow_curl = allow_curl
         try:
             self.hot_comment_count = max(0, int(hot_comment_count))
         except (TypeError, ValueError, OverflowError):
@@ -756,7 +758,7 @@ class TikTokParser(BaseVideoParser):
     ) -> Dict[str, Any]:
         logger.debug(f"[{self.name}] parse: 检测到TikTok链接")
 
-        page_data = await self.fetch_tiktok_page(original_url)
+        page_data = await self.fetch_tiktok_page(original_url) if self.allow_curl else None
         if page_data:
             final_url = page_data.get("url", original_url)
             if is_live_url(final_url) or is_live_url(original_url):

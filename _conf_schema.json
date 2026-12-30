@@ -453,6 +453,80 @@
                 ],
                 "default": [],
                 "hint": "仅对同时启用文本和富媒体的平台生效。解析到视频时省略正文；同时开启「视频仅发送封面」时，视频改发独立封面，作品另有配图时一并发送。没有视频时仍发送图文。"
+            },
+            "favorites": {
+                "description": "常用平台",
+                "type": "list",
+                "options": [
+                    "bilibili",
+                    "douyin",
+                    "kuaishou",
+                    "acfun",
+                    "hongguo",
+                    "netease",
+                    "ximalaya",
+                    "weibo",
+                    "xiaohongshu",
+                    "xianyu",
+                    "toutiao",
+                    "xiaoheihe",
+                    "xueqiu",
+                    "coolapk",
+                    "wechat",
+                    "zhihu",
+                    "tieba",
+                    "nga",
+                    "hupu",
+                    "douban",
+                    "v2ex",
+                    "juejin",
+                    "csdn",
+                    "cnblogs",
+                    "gitee",
+                    "tiktok",
+                    "youtube",
+                    "steam",
+                    "twitter",
+                    "pixiv",
+                    "github",
+                    "gitlab"
+                ],
+                "labels": [
+                    "B站",
+                    "抖音",
+                    "快手",
+                    "AcFun",
+                    "红果短剧",
+                    "网易云音乐",
+                    "喜马拉雅",
+                    "微博",
+                    "小红书",
+                    "闲鱼",
+                    "今日头条",
+                    "小黑盒",
+                    "雪球",
+                    "酷安",
+                    "微信",
+                    "知乎",
+                    "百度贴吧",
+                    "NGA",
+                    "虎扑",
+                    "豆瓣",
+                    "V2EX",
+                    "稀土掘金",
+                    "CSDN",
+                    "博客园",
+                    "Gitee",
+                    "TikTok",
+                    "YouTube",
+                    "Steam",
+                    "Twitter/X",
+                    "Pixiv",
+                    "GitHub",
+                    "GitLab"
+                ],
+                "default": [],
+                "hint": "在平台管理中点亮星标可将平台置顶。"
             }
         }
     },
@@ -780,6 +854,216 @@
                         ],
                         "default": [],
                         "hint": "默认所有支持评论且开启文本的平台都可显示；条数为 0 时全部关闭。"
+                    },
+                    "overrides": {
+                        "description": "各平台热评条数",
+                        "type": "object",
+                        "hint": "0 表示跟随全局。关闭全局热评、排除平台或关闭文本后不请求评论。",
+                        "items": {
+                            "bilibili": {
+                                "description": "B站热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "douyin": {
+                                "description": "抖音热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "acfun": {
+                                "description": "AcFun热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "hongguo": {
+                                "description": "红果短剧热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "netease": {
+                                "description": "网易云音乐热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "ximalaya": {
+                                "description": "喜马拉雅热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "weibo": {
+                                "description": "微博热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "xiaohongshu": {
+                                "description": "小红书热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "xianyu": {
+                                "description": "闲鱼热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "toutiao": {
+                                "description": "今日头条热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "xiaoheihe": {
+                                "description": "小黑盒热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "xueqiu": {
+                                "description": "雪球热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "coolapk": {
+                                "description": "酷安热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "zhihu": {
+                                "description": "知乎热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "tieba": {
+                                "description": "百度贴吧热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "nga": {
+                                "description": "NGA热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "hupu": {
+                                "description": "虎扑热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "douban": {
+                                "description": "豆瓣热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "v2ex": {
+                                "description": "V2EX热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "juejin": {
+                                "description": "稀土掘金热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "csdn": {
+                                "description": "CSDN热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "gitee": {
+                                "description": "Gitee热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "tiktok": {
+                                "description": "TikTok热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "youtube": {
+                                "description": "YouTube热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "steam": {
+                                "description": "Steam热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "twitter": {
+                                "description": "Twitter/X热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "pixiv": {
+                                "description": "Pixiv热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "github": {
+                                "description": "GitHub热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            },
+                            "gitlab": {
+                                "description": "GitLab热评条数",
+                                "type": "int",
+                                "default": 0,
+                                "min": 0,
+                                "max": 100
+                            }
+                        }
                     }
                 }
             },

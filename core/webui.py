@@ -191,6 +191,7 @@ def register_webui(plugin) -> None:
                 "config": _copy_visible_config(schema, plugin.config),
                 "providers": _provider_ids(plugin.context),
                 "revision": revision,
+                "debug": plugin.panel.debug_status(),
             })
 
     async def save_settings():
@@ -220,6 +221,47 @@ def register_webui(plugin) -> None:
                 reloaded = False
             return json_response({"ok": True, "reloaded": reloaded})
 
+    async def activity():
+        return json_response(plugin.panel.snapshot())
+
+    async def test_link():
+        payload = await read_json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+            return error_response("请粘贴一条作品链接", status_code=400)
+        text = payload["text"].strip()
+        download = payload.get("download", False)
+        if not text or len(text) > 4096 or type(download) is not bool:
+            return error_response("请提供 1 至 4096 字的分享内容和有效的试下载选项", status_code=400)
+        if payload.get("revision") != revision:
+            return error_response("配置已变更，请重新读取后再测试", status_code=409)
+        try:
+            job = plugin.panel.start(text, download)
+        except RuntimeError as exc:
+            return error_response(str(exc), status_code=409)
+        return json_response({"id": job})
+
+    async def debug_timer():
+        payload = await read_json()
+        if not isinstance(payload, dict) or type(payload.get("enabled")) is not bool:
+            return error_response("请选择开启或关闭", status_code=400)
+        try:
+            return json_response(plugin.panel.set_temporary_debug(payload["enabled"]))
+        except ValueError as exc:
+            return error_response(str(exc), status_code=409)
+
+    async def check_environment():
+        if plugin.panel.check_lock.locked():
+            return error_response("已有环境检查正在进行", status_code=409)
+        try:
+            checks = await asyncio.wait_for(plugin.panel.check_environment(), timeout=9)
+        except (asyncio.TimeoutError, TimeoutError):
+            return error_response("检查超时，请检查缓存目录和网络后重试", status_code=504)
+        return json_response({"checks": checks})
+
     prefix = f"/{Config.PLUGIN_NAME}/settings"
     register_api(prefix, get_settings, ["GET"], "读取媒体解析中枢配置")
     register_api(f"{prefix}/save", save_settings, ["POST"], "保存媒体解析中枢配置")
+    register_api(f"{prefix}/activity", activity, ["GET"], "读取媒体解析中枢近期记录")
+    register_api(f"{prefix}/test", test_link, ["POST"], "测试单条作品链接")
+    register_api(f"{prefix}/debug", debug_timer, ["POST"], "开关十分钟临时调试")
+    register_api(f"{prefix}/check", check_environment, ["POST"], "检查媒体解析环境")

@@ -33,6 +33,12 @@ _SHARE_SEPARATORS = str.maketrans({c: " " for c in "，。；！？、【】《�
 _INVISIBLE = str.maketrans("", "", "\u200b\u200c\u200d\u2060\ufeff")
 
 
+def is_share_host(host: str) -> bool:
+    """面板测试的入口与插件的分享域名列表保持一致。"""
+    match = _BARE_SHARE_URL.match(host + "/x")
+    return bool(match and match.group("host") == host)
+
+
 def normalize_share_text(text: str) -> str:
     """清理分享文案的不可见字符和标点，保留 URL 路径大小写和已编码的签名。"""
     if not text:

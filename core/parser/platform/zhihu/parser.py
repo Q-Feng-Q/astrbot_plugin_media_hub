@@ -571,6 +571,8 @@ class ZhihuParser(BaseVideoParser):
         async with self.semaphore:
             # 知乎匿名请求必须与其他平台的登录 Cookie 隔离，避免污染共享会话。
             async with aiohttp.ClientSession(
+                connector=session.connector,
+                connector_owner=False,
                 cookie_jar=aiohttp.DummyCookieJar(),
                 trust_env=False,
                 timeout=aiohttp.ClientTimeout(total=30),

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -617,6 +618,12 @@ class AdminConfig:
     clean_cache_keyword: str = "清理媒体"
     debug_mode: bool = False
     debug_chat: bool = True
+    debug_until: float = 0.0
+
+    @property
+    def debug_active(self) -> bool:
+        """临时调试按服务端单调时钟到期，不依赖浏览器或后台任务。"""
+        return self.debug_mode or time.monotonic() < self.debug_until
 
 
 # ── 配置管理器 ──────────────────────────────────────────
@@ -706,38 +713,6 @@ class ConfigManager:
             else:
                 modes[key] = OUTPUT_MODE_DISABLED
         self.parser_output = ParserOutputConfig(modes=modes)
-        self._enable_bilibili = self._parser_enabled("bilibili")
-        self._enable_douyin = self._parser_enabled("douyin")
-        self._enable_kuaishou = self._parser_enabled("kuaishou")
-        self._enable_acfun = self._parser_enabled("acfun")
-        self._enable_hongguo = self._parser_enabled("hongguo")
-        self._enable_netease = self._parser_enabled("netease")
-        self._enable_ximalaya = self._parser_enabled("ximalaya")
-        self._enable_weibo = self._parser_enabled("weibo")
-        self._enable_xiaohongshu = self._parser_enabled("xiaohongshu")
-        self._enable_xianyu = self._parser_enabled("xianyu")
-        self._enable_toutiao = self._parser_enabled("toutiao")
-        self._enable_xiaoheihe = self._parser_enabled("xiaoheihe")
-        self._enable_xueqiu = self._parser_enabled("xueqiu")
-        self._enable_coolapk = self._parser_enabled("coolapk")
-        self._enable_wechat = self._parser_enabled("wechat")
-        self._enable_zhihu = self._parser_enabled("zhihu")
-        self._enable_tieba = self._parser_enabled("tieba")
-        self._enable_nga = self._parser_enabled("nga")
-        self._enable_hupu = self._parser_enabled("hupu")
-        self._enable_douban = self._parser_enabled("douban")
-        self._enable_v2ex = self._parser_enabled("v2ex")
-        self._enable_juejin = self._parser_enabled("juejin")
-        self._enable_csdn = self._parser_enabled("csdn")
-        self._enable_cnblogs = self._parser_enabled("cnblogs")
-        self._enable_gitee = self._parser_enabled("gitee")
-        self._enable_tiktok = self._parser_enabled("tiktok")
-        self._enable_youtube = self._parser_enabled("youtube")
-        self._enable_steam = self._parser_enabled("steam")
-        self._enable_twitter = self._parser_enabled("twitter")
-        self._enable_pixiv = self._parser_enabled("pixiv")
-        self._enable_github = self._parser_enabled("github")
-        self._enable_gitlab = self._parser_enabled("gitlab")
 
         # --- message ---
         message_raw = self._as_dict(config.get("message"))
@@ -757,6 +732,11 @@ class ConfigManager:
 
         visible_fields = _selection(text_metadata, "fields", TEXT_FIELDS)
         excluded_comments = _selection(hot_comments, "excluded")
+        overrides = self._as_dict(hot_comments.get("overrides"))
+        self.hot_comment_limits = {
+            key: min(100, self._parse_non_negative_int(overrides.get(key), 0))
+            for key in HotCommentConfig.__dataclass_fields__ if key != "count"
+        }
         self.message = MessageConfig(
             reaction=ReactionMessageConfig(
                 enabled=self._parse_bool(
@@ -1300,23 +1280,23 @@ class ConfigManager:
 
     # ── 工厂方法 ────────────────────────────────────────
 
-    def _parser_enabled(self, parser_name: str) -> bool:
-        return self.parser_output.controller_has_any_output(parser_name)
-
     def _effective_hot_comment_count(self, enabled: bool, controller: str) -> int:
         text_enabled, _ = self.parser_output.output_for_controller(controller)
         if not text_enabled:
             return 0
-        if not enabled:
+        if not enabled or not self.message.hot_comments.count:
             return 0
-        return self.message.hot_comments.count
+        return self.hot_comment_limits.get(controller) or self.message.hot_comments.count
 
-    def create_parsers(self) -> List:
-        """根据配置创建并返回解析器列表。"""
+    def create_parsers(self, *, for_test: bool = False) -> List:
+        """测试时也识别关闭的平台，只在通过开关检查后访问网络。"""
+        def enabled(key: str) -> bool:
+            return for_test or self.parser_output.controller_has_any_output(key)
+
         parsers = []
         hot_comment_counts = {
-            name: self._effective_hot_comment_count(enabled, name)
-            for name, enabled in vars(self.message.hot_comments).items()
+            name: self._effective_hot_comment_count(show, name)
+            for name, show in vars(self.message.hot_comments).items()
             if name != "count"
         }
         proxy_addr = self.proxy.address or None
@@ -1331,8 +1311,8 @@ class ConfigManager:
                     and platform + ".repo" not in self.translation.summary_exclusions and self.message.text_metadata.show_summary
                     and self.parser_output.output_for_controller(platform)[0])
 
-        if self._enable_bilibili:
-            self.bilibili_parser = BilibiliParser(
+        if enabled("bilibili"):
+            bilibili = BilibiliParser(
                 cookie_runtime_enabled=self.bilibili.cookie_runtime_enabled,
                 configured_cookie=self.bilibili.cookie,
                 max_quality=self.bilibili.max_quality,
@@ -1340,43 +1320,49 @@ class ConfigManager:
                 credential_path=self.bilibili.cookie_runtime_file,
                 hot_comment_count=hot_comment_counts["bilibili"],
             )
-            parsers.append(self.bilibili_parser)
-        if self._enable_douyin:
+            if for_test:
+                # 使用单独的登录快照，测试不得发起管理员协助或改写登录文件。
+                bilibili.admin_assist_enabled = False
+                bilibili.get_auth_runtime().credential_path = ""
+            else:
+                self.bilibili_parser = bilibili
+            parsers.append(bilibili)
+        if enabled("douyin"):
             parsers.append(
                 DouyinParser(
                     hot_comment_count=hot_comment_counts["douyin"],
                     send_standalone_music=self.message.media_display.send_douyin_music,
                 )
             )
-        if self._enable_kuaishou:
+        if enabled("kuaishou"):
             parsers.append(KuaishouParser())
-        if self._enable_acfun:
+        if enabled("acfun"):
             parsers.append(
                 AcfunParser(hot_comment_count=hot_comment_counts["acfun"])
             )
-        if self._enable_hongguo:
+        if enabled("hongguo"):
             parsers.append(HongguoParser(hot_comment_count=hot_comment_counts["hongguo"]))
-        if self._enable_netease:
+        if enabled("netease"):
             parsers.append(
                 NeteaseParser(hot_comment_count=hot_comment_counts["netease"], fetch_avatar=fetch_avatar("netease"))
             )
-        if self._enable_ximalaya:
+        if enabled("ximalaya"):
             parsers.append(
                 XimalayaParser(hot_comment_count=hot_comment_counts["ximalaya"], fetch_avatar=fetch_avatar("ximalaya"))
             )
-        if self._enable_weibo:
+        if enabled("weibo"):
             parsers.append(
                 WeiboParser(hot_comment_count=hot_comment_counts["weibo"])
             )
-        if self._enable_xiaohongshu:
+        if enabled("xiaohongshu"):
             parsers.append(
                 XiaohongshuParser(hot_comment_count=hot_comment_counts["xiaohongshu"])
             )
-        if self._enable_xianyu:
+        if enabled("xianyu"):
             parsers.append(
                 XianyuParser(hot_comment_count=hot_comment_counts["xianyu"])
             )
-        if self._enable_toutiao:
+        if enabled("toutiao"):
             _, toutiao_rich_enabled = self.parser_output.output_for_controller(
                 "toutiao"
             )
@@ -1391,7 +1377,7 @@ class ConfigManager:
                         hot_comment_count=hot_comment_counts["toutiao"],
                     )
                 )
-        if self._enable_xiaoheihe:
+        if enabled("xiaoheihe"):
             parsers.append(
                 XiaoheiheParser(
                     use_video_proxy=self.proxy.xiaoheihe_use_video_proxy,
@@ -1399,67 +1385,68 @@ class ConfigManager:
                     hot_comment_count=hot_comment_counts["xiaoheihe"],
                 )
             )
-        if self._enable_xueqiu:
+        if enabled("xueqiu"):
             parsers.append(
                 XueqiuParser(hot_comment_count=hot_comment_counts["xueqiu"])
             )
-        if self._enable_coolapk:
+        if enabled("coolapk"):
             parsers.append(
                 CoolapkParser(hot_comment_count=hot_comment_counts["coolapk"])
             )
-        if self._enable_wechat:
+        if enabled("wechat"):
             parsers.append(
                 WechatParser(
                     yuanbao_cookie=self.wechat.yuanbao_cookie,
                 )
             )
-        if self._enable_zhihu:
+        if enabled("zhihu"):
             parsers.append(
                 ZhihuParser(hot_comment_count=hot_comment_counts["zhihu"])
             )
-        if self._enable_tieba:
+        if enabled("tieba"):
             parsers.append(
                 TiebaParser(hot_comment_count=hot_comment_counts["tieba"])
             )
-        if self._enable_nga:
+        if enabled("nga"):
             parsers.append(
                 NgaParser(hot_comment_count=hot_comment_counts["nga"])
             )
-        if self._enable_hupu:
+        if enabled("hupu"):
             parsers.append(
                 HupuParser(hot_comment_count=hot_comment_counts["hupu"])
             )
-        if self._enable_douban:
+        if enabled("douban"):
             parsers.append(
                 DoubanParser(hot_comment_count=hot_comment_counts["douban"])
             )
-        if self._enable_v2ex:
+        if enabled("v2ex"):
             parsers.append(
                 V2exParser(hot_comment_count=hot_comment_counts["v2ex"])
             )
-        if self._enable_juejin:
+        if enabled("juejin"):
             parsers.append(
                 JuejinParser(hot_comment_count=hot_comment_counts["juejin"])
             )
-        if self._enable_csdn:
+        if enabled("csdn"):
             parsers.append(
                 CsdnParser(hot_comment_count=hot_comment_counts["csdn"])
             )
-        if self._enable_cnblogs:
+        if enabled("cnblogs"):
             parsers.append(CnblogsParser(fetch_avatar=fetch_avatar("cnblogs")))
-        if self._enable_gitee:
+        if enabled("gitee"):
             parsers.append(
                 GiteeParser(hot_comment_count=hot_comment_counts["gitee"], repository_summary=summarize("gitee"))
             )
-        if self._enable_tiktok:
+        if enabled("tiktok"):
             parsers.append(
                 TikTokParser(
+                    allow_curl=not for_test,
                     use_proxy=self.proxy.tiktok_use_proxy,
                     proxy_url=proxy_addr,
                     hot_comment_count=hot_comment_counts["tiktok"],
                 )
             )
-        if self._enable_youtube:
+        if enabled("youtube"):
             parsers.append(
                 YoutubeParser(
                     use_proxy=self.proxy.youtube_use_proxy,
@@ -1467,7 +1454,7 @@ class ConfigManager:
                     hot_comment_count=hot_comment_counts["youtube"],
                 )
             )
-        if self._enable_steam:
+        if enabled("steam"):
             parsers.append(
                 SteamParser(
                     use_xiaoheihe=self.steam.use_xiaoheihe,
@@ -1479,7 +1466,7 @@ class ConfigManager:
                     hot_comment_count=hot_comment_counts["steam"],
                 )
             )
-        if self._enable_twitter:
+        if enabled("twitter"):
             parsers.append(
                 TwitterParser(
                     use_parse_proxy=self.proxy.twitter_use_parse_proxy,
@@ -1489,7 +1476,7 @@ class ConfigManager:
                     hot_comment_count=hot_comment_counts["twitter"],
                 )
             )
-        if self._enable_pixiv:
+        if enabled("pixiv"):
             parsers.append(
                 PixivParser(
                     cookie=self.pixiv.cookie,
@@ -1498,7 +1485,7 @@ class ConfigManager:
                     fetch_avatar=fetch_avatar("pixiv"),
                 )
             )
-        if self._enable_github:
+        if enabled("github"):
             parsers.append(
                 GitHubParser(
                     proxy_url=proxy_addr if self.proxy.github_use_proxy else None,
@@ -1506,7 +1493,7 @@ class ConfigManager:
                     repository_summary=summarize("github"),
                 )
             )
-        if self._enable_gitlab:
+        if enabled("gitlab"):
             parsers.append(
                 GitLabParser(hot_comment_count=hot_comment_counts["gitlab"], repository_summary=summarize("gitlab"))
             )

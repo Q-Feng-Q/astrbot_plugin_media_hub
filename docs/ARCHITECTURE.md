@@ -291,6 +291,12 @@ cache/runtime_manager/bilibili/cookie.json
 
 `pages/settings/` 从 `_conf_schema.json` 读取平台列表、字段类型、条件、标签和数值范围。页面通过 AstrBot Bridge 调用 `settings` 与 `settings/save`。`core/webui.py` 只返回凭据是否已配置，按配置版本和字段定义校验修改。写入成功后仅请求重载当前插件，单独报告重载结果。
 
+`parsers.favorites` 只影响列表显示。`message.hot_comments.overrides` 将站点热评上限交给解析器工厂，0 继承全局值。全局条数为 0、无文本输出、排除热评或停用平台时不会请求评论。
+
+`core/panel_tools.py` 提供受 AstrBot 保护的 `settings/test`、`settings/activity`、`settings/debug` 和 `settings/check`。每个实例同时只运行一次测试，限时 45 秒，关闭时取消。测试使用独立解析器和已生效配置，只访问匹配到的一条平台链接，禁用外部浏览器、curl 和管理员扫码请求。媒体采样每次最多读取 8 KiB。环境检查不接收客户端传入的代理地址或路径。
+
+`core/diagnostics.py` 在内存中保留最近 30 条会话和测试记录，只记录阶段、平台、耗时、计数与分类建议。临时调试使用服务端单调时钟，不回写配置。重载后清除记录和临时调试。
+
 权限优先级为：管理员直接放行，其次个人白名单、个人黑名单、群组白名单、群组黑名单；均未命中时，白名单开启则拒绝，白名单关闭则放行。管理员 ID 会自动加入用户白名单。权限根配置、白/黑名单子配置、开关值或名单类型无效时整段权限配置 fail-closed，所有消息均拒绝。
 
 ### 2.3 解析器模块 `core/parser/`

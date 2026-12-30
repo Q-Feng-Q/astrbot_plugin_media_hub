@@ -16,7 +16,7 @@
   <aside id="sidebar" aria-label="设置导航">
     <div class="brand">
       <img src="./logo.svg" width="40" height="40" alt="">
-      <div><strong>媒体解析中枢</strong><small>AstrBot 插件设置</small></div>
+      <div><strong>媒体解析中枢</strong><small>AstrBot · v1.20.0</small></div>
       <button type="button" id="closeMenu" class="icon-button mobile" aria-label="关闭菜单" data-icon="close"></button>
     </div>
     <div class="global-search">
@@ -27,24 +27,37 @@
       <div id="matches" hidden></div>
     </div>
     <nav id="nav" aria-label="配置分类"></nav>
+    <div id="debugPanel" aria-label="快速调试"></div>
     <button id="reload" class="reload" type="button"><span data-icon="refresh"></span>重新读取配置</button>
   </aside>
   <main id="main">
     <header class="topbar">
       <button type="button" id="openMenu" class="icon-button mobile" aria-label="打开设置导航" aria-controls="sidebar" aria-expanded="false" data-icon="menu"></button>
-      <h1 id="title">平台解析</h1>
-      <div id="status" role="status">读取中</div>
-      <button id="undo" class="button" type="button" title="撤销未保存的修改" disabled><span data-icon="undo"></span>撤销</button>
-      <button id="save" class="button primary" type="button" title="保存并应用 (Ctrl+S)" disabled><span data-icon="save"></span><span id="saveLabel">保存并应用</span></button>
+      <h1 id="title">平台管理</h1>
+      <span id="total" class="counter"></span>
+      <button class="button narrow-only" id="peek" type="button" hidden><span data-icon="eye"></span>预览</button>
+      <div class="actions">
+        <button id="status" title="查看本次修改" type="button" disabled>读取中</button>
+        <button id="undo" class="button" type="button" title="撤销未保存的修改" disabled><span data-icon="undo"></span>撤销</button>
+        <button id="save" class="button primary" type="button" title="保存并应用 (Ctrl+S)" disabled><span data-icon="save"></span><span id="saveLabel">保存并应用</span></button>
+      </div>
     </header>
     <section class="workspace">
       <div id="notice" role="alert" hidden></div>
+      <div id="layout">
       <div id="view" aria-busy="true">
         <div class="loading"><i></i>正在读取配置…</div>
       </div>
+      <aside id="preview" aria-label="消息预览" hidden></aside>
+      </div>
     </section>
   </main>
-  <dialog id="confirm">
+  <dialog id="sheet" aria-labelledby="sheetTitle">
+    <div class="sheet-header"><h2 id="sheetTitle"></h2><button type="button" data-close class="icon-button" aria-label="关闭" data-icon="close"></button></div>
+    <div id="sheetContent"></div>
+    <div id="sheetActions"></div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirmTitle">
     <h2 id="confirmTitle"></h2>
     <p id="confirmText"></p>
     <form method="dialog"><button class="button" value="cancel">取消</button><button id="confirmOk" class="button primary" value="ok"></button></form>

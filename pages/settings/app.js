@@ -6,28 +6,19 @@
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   })[c]);
   const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
-  const navGroups = [
-    ["解析与发送", ["parsers", "message", "trigger", "translation"]],
-    ["访问控制", ["permissions", "parse_rate_limit"]],
-    ["平台增强", ["bilibili_enhanced", "wechat", "steam", "pixiv"]],
-    ["系统设置", ["download", "proxy", "media_relay", "admin"]],
-  ];
   const sections = {
-    parsers: ["平台解析", "grid"],
-    message: ["消息输出", "message", "选择正文、卡片和媒体的展示方式。平台开关与发送方式在「平台解析」中调整。"],
-    trigger: ["触发方式", "trigger", "设置什么时候解析链接，以及引用消息时使用的关键词。"],
-    translation: ["翻译与总结", "ai", "翻译和总结可以单独启用，两者共用下方的模型提供商。"],
-    permissions: ["权限控制", "shield", "按用户和群组控制解析权限。名单中的 ID 每行填写一个。"],
-    parse_rate_limit: ["频率限制", "gauge", "分别限制重复链接和同一用户的请求次数。次数或时间窗填 0 即关闭该限制。"],
-    bilibili_enhanced: ["B 站", "tv", "设置登录信息、画质上限和管理员协助登录。"],
-    wechat: ["微信", "chat", "用于需要登录信息的微信分享内容。"],
-    steam: ["Steam", "game", "选择解析 Steam 游戏详情页的数据来源。"],
-    pixiv: ["Pixiv", "picture", "管理 Pixiv 登录信息。"],
-    download: ["下载与缓存", "download", "限制文件大小和时长，管理并发下载和共享缓存。"],
-    proxy: ["网络代理", "globe", "指定需要使用代理的请求，未选中的用途保持直连。"],
-    media_relay: ["媒体中转", "relay", "让协议端通过临时链接取得媒体文件。"],
-    admin: ["管理与调试", "tune", "开启调试并保存后，再发一次分享链接。在 AstrBot 日志中搜索「媒体解析中枢」或消息标记里的编号。"],
+    parsers: ["平台管理", "grid"], message: ["消息设置", "message"], trigger: ["触发与权限", "shield"],
+    test: ["解析测试", "test"], system: ["系统设置", "tune"],
   };
+  const groups = {
+    trigger: ["trigger","permissions","parse_rate_limit"], message: ["message","translation"],
+    system: ["admin","download","proxy","media_relay"],
+  };
+  const commentsPath = "message.hot_comments.overrides";
+  const excludedPath = "message.hot_comments.excluded";
+  const fieldsPath = "message.text_metadata.fields";
+  const picked = new Set();
+  let expanded = "", example = "bilibili", scene = "video", dialogType = "", scope = [];
   const channelFor = { bilibili_enhanced: "bilibili", wechat: "wechat", steam: "steam", pixiv: "pixiv" };
   const modePath = "message.packing.mode";
   const thresholdsPath = "message.packing.thresholds";
@@ -66,34 +57,93 @@
     }
     return null;
   }
-  function visibleField(path) {
-    return !dependency(fieldIndex.get(path));
+
+  const platformFor = path => channelFor[path.split(".")[0]] ||
+    ([customModePath,commentsPath].some(p => path.startsWith(p+".")) ? path.split(".").pop() : "");
+  const groupFor = path => {
+    const root = path.split(".")[0];
+    if (channelFor[root] || path.startsWith(customModePath) || path.startsWith(commentsPath) || path === excludedPath) return "parsers";
+    return Object.keys(groups).find(key => groups[key].includes(root)) || root;
+  };
+  const platform = id => platforms.find(p=>p.id === id);
+  const nameOf = id => platform(id)?.name || "未匹配";
+  const onPlatforms = () => platforms.filter(p=>enabled(p.id));
+  const sectionNames = {
+    trigger:"触发方式","message.packing":"发送方式","message.text_metadata":"正文与卡片",
+    "message.media_display":"视频、图片与音频","message.hot_comments":"评论",translation:"翻译与 AI 总结",
+    admin:"管理与调试",download:"下载与缓存",media_relay:"媒体中转",proxy:"网络代理",
+    "message.archive":"ZIP 归档",bilibili_enhanced:"登录与画质","message.reaction":"表情回应","message.opening":"开场语",
+  };
+  const fieldTitle = f => sectionNames[f.path] || f.description.replace(/^(发送行为|附加内容|导出行为)：/, "");
+  function precondition(path) {
+    if (path === "admin.debug_chat") return ""; // 临时调试也使用此开关
+    const field = fieldIndex.get(path);
+    const dep = field && dependency(field);
+    if (dep) return dep.target;
+    const {message:m,translation:t} = draft;
+    const on = onPlatforms();
+    if (path.startsWith("message.media_display") && !on.some(p=>outputKey("media_platforms",p.id))) return "parsers";
+    if (/^(message\.(text_metadata|hot_comments)|translation)(\.|$)/.test(path) &&
+        !on.some(p=>outputKey("text_platforms",p.id))) return "parsers";
+    if (path === "message.media_display.send_douyin_music" && (!enabled("douyin") || !outputKey("media_platforms","douyin"))) return "platform:douyin";
+    if (path === "message.media_display.interleave_images" && !m.text_metadata.fields.includes("body")) return fieldsPath;
+    if (["message.archive.max_total_size_mb","message.opening.archive_content"].includes(path) && !m.archive.command.trim()) return "message.archive.command";
+    if (path === "translation.summary_read_images" && !t.summary_categories.some(k=>k !== "repository")) return "translation.summary_categories";
+    const summary = t.summary_categories.length || t.video_summary_enabled;
+    if (path === "translation.summary_exclusions" && !summary) return "translation.summary_categories";
+    if (path.startsWith("translation.llm") && !summary && !t.enable) return "translation.enable";
+    return "";
   }
-  function isCustom(path) {
-    return path === "parsers" || path.startsWith("parsers.") || path === modePath ||
-      path.startsWith(thresholdsPath) || path.startsWith(customModePath);
+  const visibleField = path => !precondition(path);
+  function renderNav() {
+    $("nav").innerHTML = `<div class="nav-group">${Object.entries(sections).map(([key,[name,mark]])=>
+      `<button type="button" data-nav="${key}" ${active === key ? 'aria-current="page"' : ""}>
+        ${icon(mark,19)}<span>${name}</span></button>`).join("")}</div>`;
   }
   function updateStatus() {
     if (!draft) return;
     changes = [];
-    for (const [path, f] of fieldIndex) {
-      if (f.type !== "object" && JSON.stringify(get(baseline, path)) !== JSON.stringify(get(draft, path))) changes.push(path);
+    for (const [path,field] of fieldIndex) {
+      if (field.type !== "object" && JSON.stringify(get(baseline,path)) !== JSON.stringify(get(draft,path))) changes.push(path);
     }
-    const dirty = changes.length > 0;
-    $("save").disabled = pending || !dirty;
-    $("undo").disabled = pending || !dirty;
+    const count = changeRows().length;
+    const dirty = count > 0;
+    $("save").disabled = $("undo").disabled = $("status").disabled = pending || !dirty;
     $("saveLabel").textContent = pending ? "处理中…" : preview ? "保存预览" : "保存并应用";
     $("status").className = dirty ? "changed" : "";
-    $("status").textContent = pending ? "" : dirty ? "有未保存的修改" : preview ? "本地预览" : "已同步";
-    const affected = new Set(changes.map(path => isCustom(path) ? "parsers" : path.split(".")[0]));
-    document.querySelectorAll("[data-nav]").forEach(el => el.classList.toggle("modified", affected.has(el.dataset.nav)));
-    document.querySelectorAll("[data-field]").forEach(el => el.classList.toggle("modified", changes.includes(el.dataset.field)));
+    $("status").textContent = dirty ? `${count} 项改动 ›` : preview ? "离线预览" : "已同步";
+    const affected = new Set(changes.map(groupFor));
+    document.querySelectorAll("[data-nav]").forEach(el=>el.classList.toggle("modified",affected.has(el.dataset.nav)));
+    document.querySelectorAll("[data-field]").forEach(el=>el.classList.toggle("modified",changes.includes(el.dataset.field)));
+    $("total").textContent = active==="parsers" ? `已开启 ${onPlatforms().length} / ${platforms.length}` : "";
+    if ($("draftTip")) $("draftTip").hidden = !dirty;
+    if ($("quickDebug")) {
+      $("quickDebug").checked = draft.admin.debug;
+      $("quickDebug").disabled = pending;
+      $("quickHint").textContent = changes.includes("admin.debug") ? "保存后生效" : debug.permanent ? "已常驻开启" : "常驻调试";
+    }
+    refreshPreview();
   }
-  function notice(text = "", kind = "info") {
+  function action(target, title="查看设置") {
+    return target ? `<button class="link" type="button" data-jump="${escape(target)}">${title}${icon("right",14)}</button>` : "";
+  }
+  function notice(text="", kind="info", target="", label) {
     $("notice").hidden = !text;
-    $("notice").className = "notice " + kind;
-    $("notice").innerHTML = text ? `${icon(kind === "success" ? "check" : "info")}<span>${escape(text)}</span>
-      <button class="icon-button" data-dismiss aria-label="关闭提示">${icon("close", 16)}</button>` : "";
+    $("notice").className = "notice "+kind;
+    $("notice").innerHTML = text ? `${icon(kind==="success"?"check":"info")}<span>${escape(text)}</span>
+      ${action(target,label)}<button class="icon-button" data-dismiss aria-label="关闭提示">${icon("close",16)}</button>` : "";
+  }
+  function sheet(type,title,content,buttons="") {
+    dialogType = type;
+    $("sheet").dataset.type = type;
+    $("sheetTitle").textContent = title;
+    $("sheetContent").innerHTML = content;
+    $("sheetActions").innerHTML = buttons;
+    if (!$("sheet").open) $("sheet").showModal();
+  }
+  function closeSheet() {
+    $("sheet").close();
+    dialogType = "";
   }
   function confirmAction(title, text, label) {
     const dialog = $("confirm");
@@ -105,12 +155,6 @@
       dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
       dialog.showModal();
     });
-  }
-  function renderNav() {
-    $("nav").innerHTML = navGroups.map(([heading, keys]) => `
-      <div class="nav-group"><h3>${heading}</h3>
-      ${keys.filter(k => schema[k]).map(k => `<button type="button" data-nav="${k}" ${active === k ? 'aria-current="page"' : ""}>
-        ${icon(sections[k][1])}<span>${sections[k][0]}</span></button>`).join("")}</div>`).join("");
   }
   function toggle(id, enabled, label, attr) {
     return `<label class="switch"><input type="checkbox" role="switch" id="${escape(id)}" ${attr}
@@ -170,149 +214,233 @@
     if (on && !outputOf(id)) setOutput(id, "both");
     setMembership("disabled_platforms", id, !on);
   }
-  function refreshOutputSummary() {
-    const items = platforms.filter(({ id }) => enabled(id));
-    const { media_display: media, text_metadata: text, hot_comments: hot } = draft.message;
-    const full = items.filter(({ id }) => outputOf(id) === "both").length;
-    const withText = items.filter(({ id }) => outputKey("text_platforms", id));
-    const commentPlatforms = fieldIndex.get("message.hot_comments.excluded").options;
-    const canComment = withText.some(({ id }) => commentPlatforms.includes(id) && !hot.excluded?.includes(id));
-    const video = media.video_cover_only ? "仅视频封面" : media.video_send_mode === "文件" ? "逐条发视频文件" : "逐条发可播放视频";
-    const fields = withText.length && text.fields?.includes("body") ? "含正文" : "隐藏正文";
-    const comments = canComment && hot.count > 0 ? `最多 ${hot.count} 条热评` : "不发热评";
-    const hasVideo = items.some(({ id, video }) => video && outputKey("media_platforms", id));
-    $("outputSummary").textContent = items.length ?
-      [`${full}/${items.length} 个已开启平台同时发文本和媒体`, fields, comments, hasVideo && video].filter(Boolean).join(" · ") :
-      "请先开启需要解析的平台";
-    $("fullOutput").disabled = !items.length;
-  }
-  async function restoreFullOutput() {
-    const items = platforms.filter(({ id }) => enabled(id));
-    if (!items.length) return;
-    const count = fieldIndex.get("message.hot_comments.count").default;
-    if (!await confirmAction("恢复完整输出", `所有已开启的 ${items.length} 个平台将恢复文本和媒体，显示全部正文字段及可用热评（至少配置 ${count} 条）。逐条发送优先使用视频和音频文件，同时恢复正文配图与图集音乐。已关闭的平台保持关闭，发送方式和 AI 设置不变。`, "应用到草稿")) return;
-    for (const item of items) setOutput(item.id, "both");
-    const { media_display: media, text_metadata: text, hot_comments: hot } = draft.message;
-    text.fields = [...fieldIndex.get("message.text_metadata.fields").options];
-    text.share_cover = true;
-    hot.excluded = (hot.excluded || []).filter(id => !enabled(id));
-    hot.count = Math.max(Number(hot.count) || 0, count);
-    Object.assign(media, { video_cover_only: false, video_send_mode: "文件", audio_send_mode: "文件",
-      interleave_images: true, send_douyin_music: true });
-    renderView();
-    notice(changes.length ? "已恢复完整输出，保存后生效。" : "当前已是完整输出。", "success");
-  }
   function modeOf(id) {
     return get(draft, `${customModePath}.${id}`) || "跟随全局";
   }
   function globalMode() {
     return fieldIndex.get(modePath).options.indexOf(get(draft, modePath));
   }
-  function matchedPlatforms() {
-    const query = keyword.trim().toLowerCase();
-    return platforms.filter(({ id, search }) => search.includes(query) && (
-      filter === "all" || filter === "on" && enabled(id) || filter === "off" && !enabled(id)
-      || filter === "custom" && modeOf(id) !== "跟随全局"
-    ));
-  }
   function logo(item) {
     const palette = ["#3577dc", "#6856bb", "#0c997c", "#2b83a3", "#c57a17", "#4364ad"];
     const [color, mark] = platformIcons[item.id] || [palette[item.index % palette.length], item.name[0]];
     return `<span aria-hidden="true" class="platform-logo" style="--logo:${color}">${symbols[mark] ? icon(mark, 21) : escape(mark)}</span>`;
   }
-  function platformRow(item) {
-    const { id, name, video } = item;
-    const on = enabled(id);
-    const mode = modeOf(id);
-    const outputs = video ? ["both", "text", "media", "video"] : ["both", "text", "media"];
-    const modes = fieldIndex.get(`${customModePath}.${id}`).options;
-    const labels = modes.map(opt => opt === "跟随全局" ? `跟随全局 · ${["逐条", "合并", "按条件"][globalMode()]}` : opt);
-    const customized = mode !== "跟随全局";
-    return `<div class="platform-row ${on ? "" : "off"}" id="row-${id}" role="row">
-      <div class="platform-name" role="cell">${logo(item)}<strong>${escape(name)}</strong></div>
-      <div class="platform-switch" role="cell">${toggle("switch-" + id, on, name + "解析", `data-toggle="${id}"`)}
-        <span>${on ? "开启" : "关闭"}</span></div>
-      <div role="cell" class="output"><span class="compact-label">输出内容</span>
-        ${choice(outputs, outputs.map(o => outputLabels[o]), outputOf(id) || "both",
-          `aria-label="${escape(name)}输出内容" data-output="${id}" ${on ? "" : "disabled"}`)}</div>
-      <div role="cell" class="delivery ${customized ? "custom" : ""}"><span class="compact-label">发送方式</span>
-        ${choice(modes, labels, mode, `aria-label="${escape(name)}发送方式" data-delivery="${id}" ${on ? "" : "disabled"}`)}</div>
+
+  const presets = {
+    full:["完整解析","正文、媒体文件与可用热评，保留更高条数"],
+    brief:["精简解析","标题、作者、原链接和媒体，不发热评"],
+    media:["纯媒体","只发视频、图片或音频，缺少媒体时可能无输出"],
+    text:["仅文本","保留文字和热评设置，停止下载作品媒体"],
+    custom:["自定义","可按平台单独设置，或编辑全局显示内容"],
+  };
+  function commentCount(id) {
+    const hot = draft.message.hot_comments;
+    return platform(id).comments && hot.count > 0 && !hot.excluded.includes(id) && outputKey("text_platforms",id)
+      ? hot.overrides[id] || hot.count : 0;
+  }
+  function setComments(id,on) {
+    const hot = draft.message.hot_comments;
+    const selected = new Set(hot.excluded);
+    on ? selected.delete(id) : selected.add(id);
+    hot.excluded = [...new Set([...get(baseline,excludedPath),...fieldIndex.get(excludedPath).options])].filter(k=>selected.has(k));
+  }
+  function presetOf() {
+    const on = onPlatforms();
+    const {text_metadata:text, media_display:media, hot_comments:hot} = draft.message;
+    if (!on.length) return "custom";
+    for (const mode of ["media","text"]) if (on.every(p=>outputOf(p.id)===mode)) return mode;
+    if (!on.every(p=>outputOf(p.id)==="both")) return "custom";
+    const comments = on.filter(p=>p.comments);
+    if (text.fields.length===fieldIndex.get(fieldsPath).options.length && text.share_cover &&
+        !media.video_cover_only && media.video_send_mode==="文件" && media.audio_send_mode==="文件" &&
+        media.interleave_images && media.send_douyin_music && hot.count>=5 &&
+        comments.every(p=>commentCount(p.id)>=5)) return "full";
+    if (text.fields.length===3 && ["title","author","original_link"].every(k=>text.fields.includes(k))
+        && comments.every(p=>!commentCount(p.id))) return "brief";
+    return "custom";
+  }
+  function presetBar() {
+    const current = presetOf(), on = onPlatforms().length;
+    return `<div class="card preset-bar" id="presets">
+      <div class="preset-line"><h2>解析方案</h2>
+        <div class="default-mode"><label for="defaultMode">默认发送</label>
+        ${choice(fieldIndex.get(modePath).options,modeLabels,get(draft,modePath),'id="defaultMode"')}</div></div>
+      <div class="presets">${Object.entries(presets).map(([key,[label,hint]]) =>
+        `<button type="button" data-preset="${key}" aria-pressed="${key===current}" title="${hint}" ${!on && key!=="custom" ? "disabled" : ""}>${label}</button>`).join("")}</div>
+      <div class="preset-hint"><span>${on ? presets[current][1] : "请先开启需要解析的平台"}</span>
+        ${action(globalMode()===2 ? thresholdsPath : "message",globalMode()===2 ? "合并条件" : "消息设置")}</div>
     </div>`;
   }
+  function applyProfile(id) {
+    if (id==="custom") {
+      sheet("custom","自定义解析",`<p>输出内容仅应用至当前开启的 ${onPlatforms().length} 个平台，各平台的发送方式保持不变。</p>
+        <label>输出内容${choice(["","both","text","media"],["保持各平台设置",outputLabels.both,outputLabels.text,outputLabels.media],"",'id="customOutput"')}</label>
+        <label>全局热评条数<input id="customCount" type="number" min="0" required value="${escape(draft.message.hot_comments.count)}"></label>
+        <strong>消息显示内容</strong><div class="chip-set">${fieldIndex.get(fieldsPath).options.map((key,i)=>
+          `<label class="chip"><input data-custom-field type="checkbox" value="${key}" ${get(draft,fieldsPath).includes(key)?"checked":""}><span>${icon("check",14)}${fieldIndex.get(fieldsPath).labels[i]}</span></label>`).join("")}</div>`,
+        '<button class="button" data-close>取消</button><button class="button primary" id="customApply">应用到草稿</button>');
+      return;
+    }
+    const on = onPlatforms();
+    const {media_display:media,text_metadata:text,hot_comments:hot} = draft.message;
+    for (const p of on) {
+      setOutput(p.id,["text","media"].includes(id)?id:"both");
+      if (p.comments && ["brief","full"].includes(id)) setComments(p.id,id==="full");
+      if (id==="full" && p.comments && hot.overrides[p.id]>0 && hot.overrides[p.id]<5) hot.overrides[p.id] = 0;
+    }
+    if (id==="full") {
+      text.fields = [...fieldIndex.get(fieldsPath).options];
+      text.share_cover = true;
+      hot.count = Math.max(Number(hot.count)||0,5);
+      Object.assign(media,{video_cover_only:false,video_send_mode:"文件",audio_send_mode:"文件",interleave_images:true,send_douyin_music:true});
+    }
+    if (id==="brief") text.fields = ["title","author","original_link"];
+    if (id==="text" && !text.fields.length) text.fields = [...fieldIndex.get(fieldsPath).options];
+    if (id==="media") media.video_cover_only = false;
+    renderView();
+    notice(`已为 ${on.length} 个开启的平台选择「${presets[id][0]}」，发送方式保持不变。`,"success");
+  }
+  function applyCustom() {
+    const input = $("customCount");
+    if (!input.reportValidity() || !Number.isSafeInteger(input.valueAsNumber)) return;
+    const output = $("customOutput").value;
+    if (output) for (const {id} of onPlatforms()) setOutput(id,output);
+    draft.message.hot_comments.count = input.valueAsNumber;
+    set(draft,fieldsPath,Array.from($("sheet").querySelectorAll("[data-custom-field]:checked"),el=>el.value));
+    closeSheet();
+    renderView();
+  }
+
+  const filters = {all:"全部平台",favorite:"已收藏",on:"已开启",off:"已关闭",custom:"独立发送"};
+  const favorited = id => outputKey("favorites",id);
+  function matchedPlatforms() {
+    return platforms.filter(({search,id})=>search.includes(keyword.trim().toLowerCase()) &&
+      (filter==="all" || filter==="favorite" && favorited(id) || filter==="on" && enabled(id) ||
+      filter==="off" && !enabled(id) || filter==="custom" && modeOf(id)!=="跟随全局"))
+      .sort((a,b)=>Number(favorited(b.id))-Number(favorited(a.id)));
+  }
+  function effectiveMode(id) {
+    return modeOf(id)==="跟随全局" ? modeLabels[globalMode()] : modeOf(id);
+  }
+  function rowBody({id,name,comments,video}) {
+    const output = outputOf(id);
+    const values = ["both","text","media",...(video?["video"]:[])];
+    const hot = draft.message.hot_comments;
+    const advanced = Object.keys(channelFor).find(k=>channelFor[k]===id);
+    const countPath = commentsPath+"."+id;
+    return `<div class="row-body" id="settings-${id}">
+      ${!enabled(id) ? '<div class="paused">已关闭，以下偏好会在开启后生效。</div>' : ""}
+      <div class="row-fields">
+        <label>输出内容${choice(values,values.map(key=>outputLabels[key]),output||"both",`data-output="${id}" aria-label="${name}输出内容"`)}</label>
+        <label>发送方式${choice(fieldIndex.get(customModePath+"."+id).options,[`跟随全局 · ${modeLabels[globalMode()]}`,"逐条发送","合并转发"],modeOf(id),`data-delivery="${id}" id="${customModePath}.${id}" aria-label="${name}发送方式"`)}</label>
+      </div>
+      ${comments && output!=="media" ? `<div class="platform-comments">
+        <span>热门评论</span>${toggle("hot-"+id,!!hot.count && !hot.excluded.includes(id),name+"热评",`data-hot="${id}" ${!hot.count?"disabled":""}`)}
+        ${!hot.count ? action("message.hot_comments.count","先开启全局热评") : hot.excluded.includes(id) ? "" :
+          `<label id="field-${countPath}">条数 ${numeric(fieldIndex.get(countPath))}</label><small>0 跟随全局（${escape(hot.count)} 条）</small>`}
+      </div>` : ""}
+      ${video && output==="video" ? "<small>视频只发媒体，普通图文仍可发送正文和热评。</small>" : ""}
+      ${advanced ? renderGroup(advanced,"inline") : ""}
+      <div class="row-links">${action("test","测试链接")}${action("message","全局消息设置")}</div>
+    </div>`;
+  }
+  function platformRow(item) {
+    const {id,name}=item;
+    const on=enabled(id), star=favorited(id), open=expanded===id, selected=picked.has(id);
+    return `<div class="platform-row ${on?"":"off"} ${open?"open":""} ${selected?"picked":""}" id="row-${id}">
+      <div class="row-top">
+        <label class="pick"><input type="checkbox" data-pick="${id}" aria-label="选择${name}" ${selected?"checked":""}></label>
+        <button type="button" class="star icon-button" data-star="${id}" aria-pressed="${star}" aria-label="${star?"取消收藏":"收藏"}${name}" title="${star?"取消置顶":"收藏置顶"}">${icon("star",16)}</button>
+        <button type="button" class="row-info" data-expand="${id}" aria-expanded="${open}" ${open?`aria-controls="settings-${id}"`:""}>
+          <span class="identity">${logo(item)}<strong>${escape(name)}</strong></span>
+          <span class="summary">${on?outputLabels[outputOf(id)]:"已关闭"}</span>
+          <span class="how ${modeOf(id)!=="跟随全局"?"override":""}">${on?effectiveMode(id):"—"}</span>
+        </button>
+        ${toggle("on-"+id,on,name+"解析",`data-toggle="${id}"`)}
+        <button type="button" class="icon-button arrow" data-expand="${id}" aria-label="${open?"收起":"展开"}${name}设置" aria-expanded="${open}">${icon("down",16)}</button>
+      </div>
+      ${open?rowBody(item):""}
+    </div>`;
+  }
+
   function renderPlatforms() {
-    const modes = fieldIndex.get(modePath).options;
-    $("view").innerHTML = `
-      <section class="card send-card" id="defaultMode">
-        <div class="card-title"><h2>默认发送方式</h2>
-          <button class="link" type="button" data-jump="message.media_display">媒体格式设置${icon("right", 15)}</button></div>
-        <div class="modes" role="radiogroup" aria-label="默认发送方式">
-          ${modes.map((v, i) => `<label class="mode">
-            <input type="radio" name="sendMode" value="${escape(v)}" ${globalMode() === i ? "checked" : ""}>
-            <span class="mode-body"><span class="mode-icon">${icon(modeIcons[i], 22)}</span>
-            <span><strong>${modeLabels[i]}</strong><small>${modeDescriptions[i]}</small></span><i></i></span>
-          </label>`).join("")}
-        </div>
-        <div id="conditions" ${globalMode() === 2 ? "" : "hidden"}>
-          <div class="thresholds">${["image_count", "video_count", "node_count"].map(k => {
-            const field = fieldIndex.get(`${thresholdsPath}.${k}`);
-            return `<label>${field.description} ≥ ${numeric(field)}</label>`;
-          }).join("")}</div>
-          <p id="thresholdHint"></p>
-        </div>
-        <div class="output-summary">
-          <span id="outputSummary"></span>
-          <button type="button" class="link" id="fullOutput">${icon("refresh", 15)}恢复完整输出</button>
-        </div>
-        <div class="mode-hint">${icon("info", 16)}<span>OneBot v11 合并时嵌入可播放视频，音频和大视频单独发送。其他适配器逐条发送。</span>
-          <button type="button" class="link" data-jump="admin.debug">${draft.admin.debug ? "调试已开启" : "排查未响应"}${icon("right", 14)}</button>
-        </div>
-      </section>
-      <section class="card platform-card">
+    $("view").innerHTML = `${presetBar()}
+      <section class="card directory">
         <div class="platform-toolbar">
-          <div class="card-title"><h2>解析平台</h2><span id="enabledCount" class="badge"></span></div>
           <div class="tools">
-            <label class="search-box">${icon("search", 17)}<input id="platformSearch" type="search" value="${escape(keyword)}"
-              placeholder="搜索平台" aria-label="搜索平台" autocomplete="off"></label>
-            ${choice(["all", "on", "off", "custom"], ["全部平台", "已开启", "已关闭", "独立设置"], filter, 'id="filter" aria-label="筛选平台"')}
-            <details id="bulk"><summary class="button">${icon("tune", 16)}批量设置${icon("down", 14)}</summary>
-              <div class="menu"><small id="bulkCount"></small>
-              ${["开启解析", "关闭解析", "跟随全局", "逐条发送", "合并转发"].map((action, i) =>
-                `${i === 2 ? "<hr>" : ""}<button type="button" data-bulk="${action}">${action}</button>`).join("")}</div>
-            </details>
+            <label class="search-box">${icon("search",17)}<input id="platformSearch" type="search" value="${escape(keyword)}" placeholder="搜索平台" aria-label="搜索平台"></label>
+            ${choice(Object.keys(filters),Object.values(filters),filter,'id="filter" aria-label="筛选平台"')}
+            <button class="button" id="batch" type="button">${icon("batch",16)}批量设置</button>
           </div>
-        </div>
-        <div id="noPlatforms" class="warning" hidden>所有平台均已关闭，保存后将停止解析新链接。</div>
-        <div role="table" aria-label="解析平台配置">
-          <div class="platform-head" role="row">
-            <span role="columnheader">平台</span><span role="columnheader">解析开关</span>
-            <span role="columnheader">输出内容</span><span role="columnheader">发送方式</span>
+          <div class="row-top table-head">
+            <label class="pick"><input type="checkbox" id="pickPage" aria-label="全选筛选结果"></label>
+            <span></span><div class="row-info"><span id="scopeLabel"></span><span>输出内容</span><span>发送方式</span></div>
+            <span>解析</span>
           </div>
-          <div role="rowgroup" id="platformRows"></div>
+          <div class="selection" id="selection" hidden></div>
         </div>
-        <div class="platform-foot" id="platformFoot"></div>
+        <div id="platformRows"></div>
       </section>`;
     renderRows();
-    updateThresholdHint();
+  }
+  function updateSelection(items=matchedPlatforms()) {
+    const count = items.filter(({id})=>picked.has(id)).length;
+    $("pickPage").checked = !!count && count===items.length;
+    $("pickPage").indeterminate = count>0 && count<items.length;
+    $("pickPage").disabled = !items.length;
+    $("scopeLabel").textContent = `平台（${items.length}）`;
+    $("selection").hidden = !picked.size;
+    $("selection").innerHTML = `<span>已选 ${picked.size} 个${picked.size>count ? `（包含筛选外 ${picked.size-count} 个）` : ""}</span>
+      <button type="button" class="link" id="clearPicked">清空选择</button>`;
+    $("batch").disabled = !items.length && !picked.size;
   }
   function renderRows() {
     const items = matchedPlatforms();
-    const on = platforms.filter(item => enabled(item.id)).length;
-    $("enabledCount").textContent = `已开启 ${on} / ${platforms.length}`;
-    refreshOutputSummary();
-    $("noPlatforms").hidden = on !== 0;
-    $("bulkCount").textContent = `应用于筛选出的 ${items.length} 个平台`;
-    $("bulk").querySelectorAll("button").forEach(el => el.disabled = !items.length);
-    $("platformRows").innerHTML = items.map(platformRow).join("") ||
-      '<div class="empty">没有匹配的平台<button class="link" type="button" data-clear-filter>清除筛选</button></div>';
-    $("platformFoot").textContent = `显示 ${items.length} 个平台。关闭平台会保留输出内容和发送偏好。`;
+    $("platformRows").innerHTML = items.map(platformRow).join("") || `<div class="empty">${filter==="favorite"?"点击平台旁的星标即可收藏置顶":"没有匹配的平台"}
+      <button type="button" class="link" data-clear-filter>显示全部</button></div>`;
+    updateSelection(items);
   }
-  function updateThresholdHint() {
-    const enabled = Object.values(get(draft, thresholdsPath)).some(n => n > 0);
-    $("thresholdHint").textContent = enabled ? "满足任一条件即合并，填 0 可停用该条件。节点数包括文本、图片和视频。" :
-      "全部条件均已停用，跟随全局的平台将逐条发送。";
-    $("thresholdHint").classList.toggle("warn", !enabled);
+  function refreshList(focus) {
+    if (active==="parsers") {
+      $("presets").outerHTML = presetBar();
+      renderRows();
+      if (focus) (document.querySelector(focus)||$("filter")).focus({preventScroll:true});
+    }
+    updateStatus();
   }
-
+  function openBatch() {
+    scope = picked.size ? [...picked] : matchedPlatforms().map(p=>p.id);
+    if (!scope.length) return;
+    sheet("batch",`批量设置 · ${scope.length} 个平台`,
+      `<p>${picked.size?"已勾选":"当前筛选"}：${scope.map(id=>escape(nameOf(id))).join("、")}</p>
+       <label>平台开关${choice(["","on","off"],["保持原设置","开启解析","关闭解析"],"",'id="batchOn"')}</label>
+       <label>输出内容${choice(["","both","text","media","video"],["保持原设置",...Object.values(outputLabels)],"",'id="batchOutput"')}</label>
+       <label>发送方式${choice(["","跟随全局","逐条发送","合并转发"],["保持原设置","跟随全局","逐条发送","合并转发"],"",'id="batchDelivery"')}</label>
+       <label>热门评论${choice(["","on","off"],["保持原设置","允许热评","关闭热评"],"",'id="batchHot"')}</label>
+       <small>不支持视频的平台会跳过视频专属选项。热评还需启用文本并设置全局条数。</small>`,
+       '<button class="button" data-close>取消</button><button class="button primary" id="batchApply">应用到草稿</button>');
+  }
+  function editOutput(id,output) {
+    const wasOn = enabled(id);
+    setOutput(id,output);
+    if (!wasOn) setEnabled(id,false);
+  }
+  function applyBatch() {
+    const [on,output,delivery,hot] = ["batchOn","batchOutput","batchDelivery","batchHot"].map(id=>$(id).value);
+    if (![on,output,delivery,hot].some(Boolean)) return closeSheet();
+    let skipped = 0;
+    for (const id of scope) {
+      if (on) setEnabled(id,on==="on");
+      if (output && (output!=="video" || platform(id).video)) editOutput(id,output);
+      else if (output) skipped++;
+      if (delivery) set(draft,customModePath+"."+id,delivery);
+      if (hot && platform(id).comments) setComments(id,hot==="on");
+    }
+    closeSheet();
+    picked.clear();
+    refreshList();
+    notice(`已处理 ${scope.length} 个平台${skipped?`，其中 ${skipped} 个跳过视频专属选项`:""}。${changes.length?"可点改动数量逐项核对。":"当前配置无变化。"}`);
+  }
   function renderChoices(field) {
     const { path, options, labels } = field;
     const chosen = get(draft, path) || [];
@@ -367,65 +495,400 @@
     return `<input type="text" ${attrs} value="${escape(val)}" autocomplete="off">`;
   }
 
-  function fieldTitle(field) {
-    return field.description.replace(/^(发送行为|附加内容|导出行为)：/, "");
+  const hints = {
+    [fieldsPath]:"只显示作品实际提供的字段，AI 总结需另行启用。",
+    "message.hot_comments.count":"0 关闭所有热评。各平台可单独调整。",
+    "message.media_display.video_send_mode":"合并转发中直接嵌入视频。",
+    "message.media_display.audio_send_mode":"音频始终单独发送。",
+    "message.media_display.interleave_images":"适用于支持图文混排的文章。",
+    "message.text_metadata.render_paginate":"长正文和仓库 README 截图可分页。",
+    "admin.debug":"保存后常驻开启，也可从侧栏临时调试。",
+    "admin.debug_chat":"在会话结果前后各发送一条带插件名的标记。",
+    "trigger.auto_parse":"关闭后，需使用下方关键词触发。",
+    "download.cache_dir":"仅 Docker 环境读取此路径。",
+    "permissions.admin_id":"管理员不受名单限制。",
+    "bilibili_enhanced.use_cookie":"登录后可选择画质和管理员协助。",
+    "translation.summary_categories":"选择类型后，会调用配置的模型。",
+    "parse_rate_limit.same_link.max_count":"0 关闭同一链接的限制。",
+    "parse_rate_limit.same_user.max_count":"0 关闭同一用户的限制。",
+    "proxy.address":"留空使用直连。",
+  };
+  function helpButton(field,title="") {
+    return field.hint ? `<button class="help ${title?"link":"icon-button"}" type="button" data-help="${field.path}" aria-label="了解${escape(fieldTitle(field))}">${icon("help",15)}${title}</button>` : "";
   }
   function renderField(field) {
-    const { path, type, hint } = field;
-    const choices = type === "list" && field.options;
-    const cls = choices ? "wide" : type === "bool" ? "binary" : "";
-    return `<div class="field ${cls}" data-field="${path}" id="field-${path}" ${visibleField(path) ? "" : "hidden"}>
-      <div class="field-label"><label ${choices ? "" : `for="${path}"`}>${escape(fieldTitle(field))}</label>
-        ${hint ? `<p>${escape(hint)}</p>` : ""}</div>
+    const {path,type} = field;
+    const choices = type==="list" && field.options;
+    const cls = choices ? "wide" : type==="bool" ? "binary" : "";
+    const small = hints[path] || (field.hint?.length<=29 ? field.hint : "");
+    return `<div class="field ${cls}" data-field="${path}" id="field-${path}" ${visibleField(path)?"":"hidden"}>
+      <div class="field-label"><label ${choices?"":`for="${path}"`}>${escape(fieldTitle(field))}</label>
+        ${field.hint!==small ? helpButton(field) : ""}
+        ${small?`<p>${escape(small)}</p>`:""}</div>
       <div class="control">${renderControl(field)}</div></div>`;
   }
-  function groupTitle(field) {
-    if (field.path === "message.packing") return "合并转发细节";
-    return fieldTitle(field);
-  }
-  function renderGroup(path, depth = 0) {
+  const folded = new Set(["translation","message.reaction","message.opening","message.archive","download",
+    "proxy","media_relay","parse_rate_limit","permissions.blacklist","permissions.whitelist","bilibili_enhanced.admin_assist"]);
+  function renderGroup(path,style="card") {
     const group = fieldIndex.get(path);
-    const entries = Object.keys(group.items).map(k => fieldIndex.get(`${path}.${k}`)).filter(f => f && !isCustom(f.path));
-    const fields = entries.filter(f => f.type !== "object");
-    const groups = entries.filter(f => f.type === "object");
-    const own = fields.map(renderField).join("");
-    const nested = groups.map(f => renderGroup(f.path, depth + 1)).join("");
-    const heading = depth === 0 ? "基本设置" : groupTitle(group);
-    const title = depth || groups.length ? `<h2>${escape(heading)}</h2>` : "";
-    const hint = depth && group.hint && path !== "message.packing" ? `<p class="group-hint">${escape(group.hint)}</p>` : "";
-    if (!depth) {
-      return `${fields.length ? `<section class="card group">${title}${own}</section>` : ""}${nested}`;
+    const children = Object.keys(group.items).map(k=>fieldIndex.get(path+"."+k)).filter(f=>f &&
+      ![customModePath,commentsPath,excludedPath,modePath].includes(f.path));
+    const base = children.filter(f=>f.type!=="object").map(renderField).join("");
+    const nested = children.filter(f=>f.type==="object").map(f=>renderGroup(f.path,"subgroup")).join("");
+    let extra = "";
+    if (path==="message.packing") {
+      extra = `<div id="field-${modePath}" class="modes">${fieldIndex.get(modePath).options.map((value,i)=>
+        `<label class="mode"><input name="sendMode" type="radio" value="${escape(value)}" ${globalMode()===i?"checked":""}>
+        <span class="mode-body">${icon(modeIcons[i],18)}<strong>${modeLabels[i]}</strong><small>${modeDescriptions[i]}</small></span></label>`).join("")}</div>
+        <small class="note">合并转发适用于 OneBot v11，其他适配器逐条发送。音频和大文件单发。</small>`;
     }
-    return `<section class="${depth === 1 ? "card group" : "subgroup"}" id="field-${path}"
-      data-group="${path}" ${visibleField(path) ? "" : "hidden"}>${title}${hint}${own}${nested}</section>`;
+    const help = path==="message.hot_comments" ? `<div class="note">${action("parsers","按平台设置热评")}</div>` :
+      path==="admin" ? `<div class="debug-sample"><strong>调试消息示例</strong><p>【媒体解析中枢】#a13f02 开始</p>
+        <small>解析结果在两条标记之间发送，可按编号查找日志。</small><p>【媒体解析中枢】#a13f02 结束 · 解析成功 1/1 · 2.30 秒</p></div>` : "";
+    const title = escape(fieldTitle(group));
+    const content = extra + (path==="message.packing"?nested+base:base+nested) + help;
+    const attrs = `class="${style} group" id="field-${path}" data-group="${path}" ${visibleField(path)?"":"hidden"}`;
+    if (folded.has(path)) {
+      return `<details ${attrs}><summary><strong>${title}</strong>${icon("down",17)}</summary>
+        ${helpButton(group,"查看说明")}${content}</details>`;
+    }
+    return `<section ${attrs}><h2>${title}${helpButton(group)}</h2>${content}</section>`;
   }
   function refreshConditions() {
-    for (const el of $("view").querySelectorAll("[data-field], [data-group]")) {
+    for (const el of $("view").querySelectorAll("[data-field],[data-group]")) {
       el.hidden = !visibleField(el.dataset.field || el.dataset.group);
     }
+    if ($("noMedia")) $("noMedia").hidden = visibleField("message.media_display");
+    if ($("noText")) $("noText").hidden = visibleField("message.text_metadata");
+    if ($("risks")) $("risks").innerHTML = risks().map(([msg,target]) =>
+      `<div class="notice warning">${icon("info")}<span>${escape(msg)}</span>${action(target)}</div>`).join("");
+  }
+  function risks() {
+    const items = [];
+    if (!onPlatforms().length) items.push(["全部平台已关闭，无法解析新链接。","parsers"]);
+    if (!draft.trigger.auto_parse && !draft.trigger.keywords.some(v=>v.trim())) items.push(["自动解析已关闭，也没有可用的手动触发关键词。","trigger.keywords"]);
+    const list = draft.permissions.whitelist;
+    if (list.enable && !list.user.length && !list.group.length) items.push(["白名单为空，只有管理员可以触发解析。","permissions.whitelist.user"]);
+    const {packing,text_metadata:meta,hot_comments:hot} = draft.message;
+    if (globalMode()===2 && !Object.values(packing.thresholds).some(n=>n>0)) items.push(["所有合并条件均为 0，将逐条发送。",thresholdsPath]);
+    if (onPlatforms().some(p=>outputOf(p.id)==="text") && !meta.fields.length && !hot.count) items.push(["仅文本平台没有选择显示内容。",fieldsPath]);
+    return items;
   }
   function renderView() {
     $("title").textContent = sections[active][0];
     renderNav();
-    if (active === "parsers") {
-      renderPlatforms();
-    } else {
-      const channel = channelFor[active];
-      const paused = channel && !enabled(channel);
-      $("view").innerHTML = `<div class="intro">${escape(sections[active][2])}</div>
-        ${paused ? `<div class="notice info">${icon("info")}<span>此平台已关闭，开启解析后以下设置才会生效。</span>
-          <button type="button" class="link" data-jump="platform:${channel}">前往开启</button></div>` : ""}
-        ${active === "message" ? '<button class="link shortcut" type="button" data-jump="message.packing.mode">调整默认发送方式 →</button>' : ""}
-        ${renderGroup(active)}
-        ${active === "admin" ? `<section class="card trace-guide">
-          <h2>调试消息示例</h2>
-          <p>【媒体解析中枢】#a13f02 开始</p>
-          <small>正文、评论和媒体在两条标记之间发送。</small>
-          <p>【媒体解析中枢】#a13f02 结束 · 解析成功 1/1，已发送结果 · 2.30 秒</p>
-          <small>没有开始日志时，检查 AstrBot 是否收到这条消息、当前会话是否启用插件。只有开始日志时，按编号查看最后完成的步骤。</small>
-        </section>` : ""}`;
+    const withPreview = ["parsers","message"].includes(active);
+    $("layout").classList.toggle("with-preview",withPreview);
+    $("preview").hidden = $("peek").hidden = !withPreview;
+    if (active==="parsers") renderPlatforms();
+    if (active==="message") {
+      $("view").innerHTML = `<div id="risks"></div>${renderGroup("message.packing")}
+        <div class="card group">${renderField(fieldIndex.get("message.quote_user_message"))}</div>
+        <div class="notice info" id="noText"><span>当前没有平台发送文本，正文和热评设置已收起。</span>${action("parsers","选择输出内容")}</div>
+        ${renderGroup("message.text_metadata")}${renderGroup("message.hot_comments")}
+        <div class="notice info" id="noMedia"><span>当前没有平台发送媒体，格式设置已收起。</span>${action("parsers","选择输出内容")}</div>
+        ${["message.media_display","message.opening","message.reaction","message.archive","translation"].map(p=>renderGroup(p)).join("")}`;
     }
+    if (active==="trigger") $("view").innerHTML = '<div id="risks"></div>' + groups.trigger.map(p=>renderGroup(p)).join("");
+    if (active==="system") $("view").innerHTML = checkCard() + groups.system.map(p=>renderGroup(p)).join("");
+    if (active==="test") renderTest();
+    refreshConditions();
     updateStatus();
+  }
+
+  // 用人能核对的单位展示改动，不把凭据或名单抄到对照表里。
+  const listPaths = new Set(["parsers.text_platforms","parsers.media_platforms","parsers.video_without_text",
+    "parsers.disabled_platforms","parsers.favorites",excludedPath]);
+  function displayValue(field,val) {
+    if (field.secret) return val?.clear ? "待清空" : typeof val==="string" ? "已更新" : val?.configured ? "已配置" : "未设置";
+    if (field.path.startsWith("permissions.") && field.type!=="bool")
+      return Array.isArray(val) ? `${val.length} 个 ID` : val ? "已填写" : "未填写";
+    if (["proxy.address","media_relay.callback_url","translation.llm.custom_provider.base_url","download.cache_dir"].includes(field.path))
+      return val ? "已填写（隐藏）" : "未填写";
+    if (field.type==="bool") return val ? "开启" : "关闭";
+    if (field.path===modePath) return modeLabels[field.options.indexOf(val)];
+    if (field.path.startsWith(commentsPath+".")) return val===0 ? "跟随全局" : `${val} 条`;
+    if (Array.isArray(val)) return val.map(v=>field.labels?.[field.options?.indexOf(v)] || v).join("、") || "无";
+    return val==null || val==="" ? "未填写" : String(val);
+  }
+  function changeRows() {
+    const rows = [];
+    if (changes.some(path=>listPaths.has(path))) for (const {id,name} of platforms) {
+      const mode = cfg => {
+        const p = cfg.parsers, text = p.text_platforms.includes(id), media = p.media_platforms.includes(id);
+        return text && media ? p.video_without_text.includes(id) ? outputLabels.video : outputLabels.both :
+          text ? outputLabels.text : media ? outputLabels.media : "未选择";
+      };
+      const old = mode(baseline), now = mode(draft);
+      if (old!==now || baseline.parsers.video_without_text.includes(id)!==draft.parsers.video_without_text.includes(id))
+        rows.push({label:name+" · 输出内容",target:"platform:"+id,old,now,undo:()=>{
+          for (const key of ["text_platforms","media_platforms","video_without_text"]) setMembership(key,id,baseline.parsers[key].includes(id));
+        }});
+      for (const [path,title,labels] of [
+        ["parsers.disabled_platforms","平台开关",["开启","关闭"]],["parsers.favorites","收藏",["未收藏","已置顶"]],
+        [excludedPath,"热门评论",["允许","关闭"]],
+      ]) {
+        const before = get(baseline,path).includes(id), after = get(draft,path).includes(id);
+        if (before===after) continue;
+        rows.push({label:name+" · "+title,target:"platform:"+id,old:labels[+before],now:labels[+after],
+          undo:()=>path===excludedPath ? setComments(id,!before) : setMembership(path.slice(8),id,before)});
+      }
+    }
+    for (const path of changes) {
+      if (listPaths.has(path)) continue;
+      const field = fieldIndex.get(path), name = platformFor(path);
+      const label = path.startsWith(customModePath+".") ? nameOf(name)+" · 发送方式" :
+        path.startsWith(commentsPath+".") ? nameOf(name)+" · 热评条数" :
+        (name ? nameOf(name) : fieldTitle(fieldIndex.get(field.parent)))+" · "+fieldTitle(field);
+      const old = displayValue(field,get(baseline,path)), now = displayValue(field,get(draft,path));
+      rows.push({label,target:path,old,now:old===now ? now+"（已变更）" : now,
+        undo:()=>set(draft,path,structuredClone(get(baseline,path)))});
+    }
+    return rows;
+  }
+  function showChanges() {
+    const rows = changeRows();
+    if (!rows.length) return closeSheet();
+    const pos = $("sheet").open ? $("sheetContent").scrollTop : 0;
+    sheet("changes",`待保存 · ${rows.length} 项改动`,rows.map(({label,target,old,now},i)=>
+      `<div class="change-line"><div><button type="button" data-jump="${escape(target)}">${escape(label)}${icon("right",13)}</button>
+      <div><span>${escape(old)}</span> → <b>${escape(now)}</b></div></div>
+      <button type="button" class="link" data-revert="${i}" aria-label="撤销${escape(label)}">${icon("undo",14)}撤销</button></div>`).join(""),
+      `<button class="button" data-close>继续编辑</button><button class="button primary" id="saveSheet">${preview?"保存预览":"保存并应用"}</button>`);
+    $("sheetContent").scrollTop = pos;
+  }
+  function sceneOptions(id) {
+    if (["netease","ximalaya"].includes(id)) return {audio:"音频"};
+    return platform(id)?.video ? {video:"视频",gallery:"图文"} : {gallery:"图文"};
+  }
+  function chooseExample(id) {
+    example = id;
+    const scenes = sceneOptions(id);
+    if (!Object.hasOwn(scenes,scene)) scene = Object.keys(scenes)[0];
+  }
+  function messageExample() {
+    const id = example;
+    const {text_metadata:meta,media_display:media,packing,opening} = draft.message;
+    const {translation} = draft;
+    const show = key => meta.fields.includes(key);
+    const video = scene==="video", audio = scene==="audio", gallery = scene==="gallery";
+    const text = outputKey("text_platforms",id) && !(video && outputOf(id)==="video");
+    const rich = outputKey("media_platforms",id);
+    const comments = text ? commentCount(id) : 0;
+    const images = !rich ? 0 : gallery ? 3 : video && media.video_cover_only ? 1 : 0;
+    const hasClip = video && rich && !images;
+    const title = audio ? "晚风电台 · 城市漫步" : "下班后，去海边看日落";
+    const summary = show("summary") && (video ? id==="bilibili" && translation.video_summary_enabled :
+      gallery && translation.summary_categories.length>0);
+    const body = text ? [
+      show("title") && `<b>${title}</b>`,
+      (show("author") || show("timestamp")) && `<small>${[show("author") && "小岛日记",show("timestamp") && "今天 18:30"].filter(Boolean).join(" · ")}</small>`,
+      show("body") && `<span>${audio?"这一期，聊聊夏夜里听到的声音。":"沿着海岸线散步，刚好遇见晚霞。"}</span>`,
+      summary && "<span>AI 总结 · 记录傍晚的城市风景</span>",
+      show("original_link") && `<span class="fake-link">${nameOf(id)} · 原始链接 ↗</span>`,
+    ].filter(Boolean).join("") : "";
+    const card = meta.render_to_image && text && !!body;
+    const picture = `<div class="scenery" aria-hidden="true"><i></i>${hasClip?icon("play",29):""}</div>`;
+    const nodes = [];
+    if (body) nodes.push(`<div class="bubble ${card?"render-card theme-"+fieldIndex.get("message.text_metadata.render_style").options.indexOf(meta.render_style):""}">
+      ${card && meta.render_layout==="分享卡" && meta.share_cover && rich && !audio ? picture : ""}${body}
+      ${card?`<small>${escape(meta.render_layout)} · ${escape(meta.render_style)}</small>`:""}</div>`);
+    if (comments) nodes.push(`<div class="bubble comments"><strong>热评 · 最多 ${escape(comments)} 条</strong><span>小雨　这期我喜欢！</span></div>`);
+    const cut = packing.thresholds;
+    const mode = effectiveMode(id);
+    const total = nodes.length + images + Number(hasClip);
+    const merged = mode===modeLabels[1] || (mode===modeLabels[2] &&
+      [[images,cut.image_count],[Number(hasClip),cut.video_count],[total,cut.node_count]].some(([n,t])=>t>0 && n>=t));
+    function file(mark,label,info) {
+      return `<div class="bubble attachment"><span>${icon(mark,21)}</span><div><strong>${label}</strong><small>${info}</small></div></div>`;
+    }
+    if (hasClip) nodes.push(!merged && media.video_send_mode==="文件" ? file("file",title+".mp4","视频文件 · 12.6 MB")
+      : `<div class="bubble sample-video">${picture}<small>可播放视频 · 01:24</small></div>`);
+    if (images) {
+      const perImage = media.image_send_mode==="逐张发送";
+      const label = video ? "视频封面" : perImage ? "逐张发送" : "多图一条";
+      nodes.push(`<div class="bubble sample-images"><div class="pictures ${perImage?"apart":""}">${picture.repeat(images)}</div><small>${label} · ${images} 张</small></div>`);
+    }
+    const song = rich && (audio || gallery && id==="douyin" && media.send_douyin_music);
+    const music = song ? file("music",media.audio_send_mode==="语音" ? ")))  32″" : audio ? title+".mp3" : "图集背景音乐.mp3",
+      media.audio_send_mode==="语音" ? "单独发送语音" : "音频文件 · 单独发送") : "";
+    if (!enabled(id)) return `<div class="preview-empty">${nameOf(id)}解析已关闭${action("platform:"+id,"查看平台")}</div>`;
+    if (!nodes.length && !music) return `<div class="preview-empty">当前没有可预览的内容${action("platform:"+id,"检查输出选项")}</div>`;
+    const output = merged && nodes.length ? `<div class="forward"><strong>${icon("merge",15)} 合并转发</strong>${nodes.join("")}</div>` : nodes.join("");
+    const debugOn = (draft.admin.debug || until>Date.now()) && draft.admin.debug_chat;
+    return `<div class="mock-head">${logo(platform(id))}<div><strong>媒体解析中枢</strong>
+       <small>${nameOf(id)} · ${mode===modeLabels[2]?"按条件 · ":""}${merged && nodes.length?"合并转发":"逐条发送"}</small></div></div>
+      ${debugOn?'<small>【媒体解析中枢】#a13f02 开始</small>':""}
+      ${draft.message.quote_user_message?'<small>↪ 引用原消息</small>':""}
+      ${opening.enable && opening.content?`<div class="bubble">${escape(opening.content.slice(0,88))}</div>`:""}
+      ${output}${music}
+      ${debugOn?'<small>【媒体解析中枢】#a13f02 结束</small>':""}`;
+  }
+  function previewMarkup() {
+    const scenes = sceneOptions(example);
+    return `<div class="preview-head"><h2>${icon("eye",18)} 消息预览</h2><small>示例数据</small></div>
+      <div class="preview-tools">
+        ${choice(platforms.map(p=>p.id),platforms.map(p=>p.name),example,'data-example aria-label="预览平台"')}
+        ${Object.keys(scenes).length>1?choice(Object.keys(scenes),Object.values(scenes),scene,'data-scene aria-label="预览作品类型"'):""}
+      </div>
+      <div class="conversation">${messageExample()}</div>
+      <div class="preview-end"><small>按草稿模拟 OneBot v11 消息，实际内容以作品和协议端为准。</small>${action("test","用真实链接测试")}</div>`;
+  }
+  function refreshPreview() {
+    if ($("preview").hidden) return;
+    const markup = previewMarkup();
+    $("preview").innerHTML = markup;
+    if ($("sheet").open && dialogType==="preview") $("sheetContent").innerHTML = markup;
+  }
+
+  let debug = {}, until = 0, records = [], checks = [], job = null, lastTest = "";
+  let timer, testText = "", trialDownload = true, checking = false, sending = false, debugging = false;
+  function setDebug(state) {
+    debug = state || {permanent:baseline.admin.debug,chat:baseline.admin.debug_chat};
+    until = debug.remaining>0 ? Date.now()+debug.remaining*1000 : 0;
+    $("debugPanel").innerHTML = `<div><span>${icon("tune",16)}调试模式</span>
+      ${toggle("quickDebug",draft.admin.debug,"常驻调试","")}</div>
+      <small id="quickHint">${changes.includes("admin.debug")?"保存后生效":debug.permanent?"已常驻开启":"常驻调试"}</small>
+      <button type="button" class="button" data-debug-timer></button>`;
+    tickDebug();
+  }
+  function tickDebug() {
+    const left = Math.max(0,Math.ceil((until-Date.now())/1000));
+    const clock = `${Math.floor(left/60)}:${String(left%60).padStart(2,"0")}`;
+    for (const button of document.querySelectorAll("[data-debug-timer]")) {
+      const label = left ? `结束调试 ${clock}` : debug.permanent ? "常驻调试中" : "调试 10 分钟";
+      if (button.textContent.trim()!==label) button.innerHTML = icon("clock",15)+`<span>${label}</span>`;
+      button.disabled = debugging || pending || !!debug.permanent || preview;
+      button.classList.toggle("running",!!left);
+      button.title = preview ? "请在 AstrBot 中使用临时调试" : left ? "立即关闭临时调试" :
+        debug.permanent ? "关闭常驻调试并保存后可使用" : `立即生效，到期自动关闭。${debug.chat?"会在会话中发送调试标记":"仅写入日志"}`;
+    }
+    if (until && !left) {
+      until=0;
+      refreshPreview();
+    }
+  }
+  async function toggleDebug() {
+    if (debugging || preview || debug.permanent) return;
+    const enabled = !(until>Date.now());
+    debugging=true;
+    tickDebug();
+    try {
+      const state = unwrap(await bridge.apiPost("settings/debug",{enabled}));
+      setDebug(state);
+      refreshPreview();
+      notice(enabled?`临时调试已开启，10 分钟后自动关闭。${state.chat?"会话中会显示开始和结束标记。":"仅写入日志。"}`:"已关闭临时调试。","success");
+    } catch (error) {
+      notice(error.message || "切换调试失败","error","admin.debug");
+    } finally {
+      debugging=false;
+      tickDebug();
+    }
+  }
+  function checkCard() {
+    return `<section class="card group" id="environment">
+      <div class="card-title"><h2>环境检查</h2><button id="runCheck" class="button" type="button" ${checking||preview?"disabled":""}>${icon("gauge")}${checking?"检查中…":"开始检查"}</button></div>
+      <small class="note">${preview?"离线预览不连接服务器。":"检查 FFmpeg、缓存、代理和登录状态。只读取已生效设置。"}</small>
+      ${checks.map(c=>`<div class="check-row"><strong>${escape(c.label)}</strong><span class="pill ${escape(c.status)}">${({success:"通过",warning:"需检查",error:"异常",info:"提示"})[c.status]}</span>
+        <span>${escape(c.detail)}</span>${action(c.target,"设置")}</div>`).join("")}</section>`;
+  }
+  async function runCheck() {
+    if (checking || preview) return;
+    checking=true;
+    $("environment").outerHTML=checkCard();
+    try {
+      const result=unwrap(await bridge.apiPost("settings/check",{}));
+      checks=result.checks;
+    } catch (error) {
+      notice(error.message || "检查失败，请稍后重试","error","system");
+    } finally {
+      checking=false;
+      if ($("environment")) $("environment").outerHTML=checkCard();
+    }
+  }
+  const labelFor = {success:"成功",skip:"跳过",warning:"需检查",error:"失败"};
+  const duration = ms => ms>=1000 ? (ms/1000).toFixed(2)+" 秒" : ms+" 毫秒";
+  function recordDetails(entry) {
+    return `<ol class="steps">${entry.steps.map(step=>`<li><div><strong>${escape(step.phase)}</strong>
+      <small>${escape(step.detail)}</small></div><small>+${escape(duration(step.ms))}</small></li>`).join("")}</ol>
+      ${action(entry.target,entry.target==="test"?"重新测试":"检查设置")}`;
+  }
+  function renderActivity() {
+    if (!$("records")) return;
+    const open=new Set(Array.from($("records").querySelectorAll("details[open]"),el=>el.dataset.entry));
+    $("records").innerHTML=records.map(entry=>{
+      const label=entry.platforms.map(nameOf).join("、") || "未识别平台";
+      const date=new Date(entry.time).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+      return `<details data-entry="${escape(entry.id)}" ${open.has(entry.id)?"open":""}>
+        <summary><div><strong>${escape(label)}</strong><small>${entry.source==="test"?"面板测试":"会话"} · ${escape(date)} · ${escape(duration(entry.ms))} · #${escape(entry.id.slice(0,6))}</small>
+          <div>${escape(entry.summary)}</div></div><span class="pill ${entry.status==="skip"?"info":escape(entry.status)}">${labelFor[entry.status]}</span>${icon("down",16)}</summary>
+          ${recordDetails(entry)}</details>`;
+    }).join("") || '<div class="empty">暂无记录。测试一条链接或向机器人发送分享消息。</div>';
+    const result=records.find(r=>r.id===lastTest);
+    $("runTest").disabled=!!job || sending || preview;
+    $("runTest").textContent=job || sending ? "测试中…" : "开始测试";
+    $("testResult").innerHTML=job ? `<div class="loading"><i></i>${escape(job.phase)} · ${duration(job.ms)}</div>` :
+      result ? `<div class="notice ${result.status==="skip"?"info":escape(result.status)}"><span>${escape(result.platforms.map(nameOf).join("、"))} ${escape(result.summary)} · ${duration(result.ms)}</span></div>
+        ${recordDetails(result)}` : "";
+  }
+  async function pollActivity() {
+    clearTimeout(timer);
+    if (preview || active!=="test") return;
+    const rev=revision;
+    try {
+      const result=unwrap(await bridge.apiGet("settings/activity",{}));
+      if (rev!==revision || active!=="test") return;
+      records=result.history;
+      job=result.running;
+      if (job) lastTest=job.id;
+      if (result.debug) setDebug(result.debug);
+      renderActivity();
+      if (job) timer=setTimeout(pollActivity,1000);
+    } catch (error) {
+      if (active==="test") notice(error.message || "读取记录失败，请刷新重试","error","test","刷新");
+    }
+  }
+  async function runTest() {
+    if (preview || job || sending) return;
+    const text=$("testLink").value.trim();
+    if (!text) {
+      $("testLink").focus();
+      return notice("请先粘贴一条作品分享链接。","warning");
+    }
+    sending=true;
+    lastTest="";
+    renderActivity();
+    notice();
+    try {
+      const result=unwrap(await bridge.apiPost("settings/test",{text,download:trialDownload,revision}));
+      lastTest=result.id;
+      job={id:lastTest,phase:"识别链接",ms:0};
+    } catch (error) {
+      notice(error.message || "无法启动测试，请重新读取配置。","error","reload","重新读取");
+    } finally {
+      sending=false;
+      renderActivity();
+      await pollActivity();
+    }
+  }
+  function renderTest() {
+    $("view").innerHTML=`<section class="card group probe">
+      <div class="card-title"><h2>单条链接测试</h2><button type="button" class="button" data-debug-timer></button></div>
+      <small>${preview?"离线预览不访问平台，请在 AstrBot 面板中使用真实测试。":"使用已生效配置，不检查会话权限与关键词，不发消息，也不调用 AI。"}</small>
+      <div id="draftTip" class="notice warning">当前有未保存的修改。请保存后再验证新配置。</div>
+      <textarea id="testLink" aria-label="分享链接" rows="3" maxlength="4096" spellcheck="false" placeholder="粘贴一条公开作品链接、分享文案或 BV 号">${escape(testText)}</textarea>
+      <div class="probe-actions"><label><input type="checkbox" id="trialDownload" ${trialDownload?"checked":""}>试下载媒体</label>
+        <button type="button" id="runTest" class="button primary">开始测试</button></div>
+      <small class="note">每类媒体试读首项，单次最多 8 KiB。不会保存文件、转码或执行 README 截图。</small>
+      <div id="testResult" aria-live="polite"></div>
+      </section>
+      <section class="card group"><div class="card-title"><h2>最近解析</h2>
+        <button type="button" class="link" id="refreshLog" ${preview?"disabled":""}>${icon("refresh",15)}刷新</button></div>
+        <small class="note">仅在内存保留最近 30 条，重载后清空。不记录消息、链接和用户 ID。</small>
+        <div id="records"></div></section>${checkCard()}`;
+    renderActivity();
+    tickDebug();
+    pollActivity();
   }
   function openMenu(isOpen) {
     const drawer = isOpen && window.matchMedia("(max-width: 940px)").matches;
@@ -445,64 +908,65 @@
     renderView();
     window.scrollTo(0, 0);
   }
-  function jumpTo(path) {
-    const isPlatform = path.startsWith("platform:");
-    const id = isPlatform ? path.slice(9) : "";
-    if (isPlatform) {
-      filter = "all";
-      keyword = "";
-    }
-    switchSection(isPlatform || isCustom(path) ? "parsers" : path.split(".")[0]);
-    let anchor = isPlatform ? "row-" + id : "field-" + path;
-    if (!isPlatform) {
-      const field = fieldIndex.get(path);
-      const condition = field && dependency(field);
-      if (condition) {
-        const parent = fieldIndex.get(condition.target);
-        const action = typeof condition.value === "boolean" ? `${condition.value ? "开启" : "关闭"}「${parent.description}」` :
-          `将「${parent.description}」设为「${condition.value}」`;
-        notice(`请先${action}，再调整「${field.description}」。`);
-        path = condition.target;
-        anchor = "field-" + path;
-      }
-      if (isCustom(path)) anchor = path === modePath || path.startsWith(thresholdsPath) ? "defaultMode" : "platformRows";
-    }
-    const target = $(anchor);
-    if (target) {
-      target.classList.add("highlight");
-      target.scrollIntoView({ block: "center", behavior: "instant" });
-      setTimeout(() => target.classList.remove("highlight"), 1800);
-    }
-  }
 
+  function jumpTo(path) {
+    if (path==="reload") return $("reload").click();
+    if (sections[path]) return switchSection(path);
+    const initial=path;
+    let reason="";
+    for (let i=0;i<6;i++) {
+      const dep=precondition(path);
+      if (!dep) break;
+      path=dep;
+      reason=`请先调整「${fieldIndex.get(dep)?.description || "平台输出"}」，再设置「${fieldIndex.get(initial)?.description || "此选项"}」。`;
+    }
+    const id=path.startsWith("platform:") ? path.slice(9) : platformFor(path);
+    const section=path.startsWith("platform:") ? "parsers" : groupFor(path);
+    if (section==="parsers") {
+      keyword="";
+      filter="all";
+      expanded=platform(id)?id:"";
+      if (expanded) chooseExample(expanded);
+    }
+    if (!sections[section]) return;
+    switchSection(section);
+    const target=$("field-"+path) || (id && $("row-"+id)) || (section==="test" && $("testLink"));
+    if (target) {
+      let parent=target;
+      while (parent) {
+        if (parent.tagName==="DETAILS") parent.open=true;
+        parent=parent.parentElement;
+      }
+      target.classList.add("highlight");
+      target.scrollIntoView({block:"center",behavior:"instant"});
+      setTimeout(()=>target.classList.remove("highlight"),1800);
+    }
+    if (reason) notice(reason);
+  }
   function searchEverything() {
-    const query = $("search").value.trim().toLowerCase();
-    const panel = $("matches");
-    panel.hidden = !query;
+    const query=$("search").value.trim().toLowerCase(), panel=$("matches");
+    panel.hidden=!query;
     if (!query || !draft) return;
-    const rows = [];
-    if ("完整输出 恢复完整输出".includes(query)) rows.push(["section:parsers", "恢复完整输出", "平台解析 · 默认发送方式"]);
-    for (const item of platforms) {
-      if (item.search.includes(query)) rows.push([`platform:${item.id}`, item.name, "平台解析 · " + (enabled(item.id) ? "已开启" : "已关闭")]);
+    const rows=[];
+    for (const [key,[name]] of Object.entries(sections)) if (name.includes(query)) rows.push([key,name,"主菜单"]);
+    for (const p of platforms) if (p.search.includes(query)) rows.push(["platform:"+p.id,p.name,"平台管理 · "+(enabled(p.id)?"已开启":"已关闭")]);
+    for (const [path,field] of fieldIndex) {
+      if (path.startsWith(customModePath) || path.startsWith("parsers.") || path===excludedPath || path===commentsPath) continue;
+      const section=groupFor(path);
+      const keys=[fieldTitle(field),field.description,path,field.hint,...field.labels||[],...field.options||[]].join(" ").toLowerCase();
+      if (!keys.includes(query)) continue;
+      const where=[sections[section][0],...field.parents.map(p=>fieldTitle(fieldIndex.get(p)))].join(" / ");
+      rows.push([path,fieldTitle(field),where]);
     }
-    for (const [path, field] of fieldIndex) {
-      if (path.startsWith(customModePath) || path.startsWith("parsers.")) continue;
-      const root = isCustom(path) ? "parsers" : field.root;
-      const label = sections[root][0];
-      const group = field.parents.slice(1).map(k => groupTitle(fieldIndex.get(k)));
-      const keys = [field.description, path, field.hint, ...field.labels || [], ...field.options || []].join(" ").toLowerCase();
-      if (!keys.includes(query) && !(field.path === root && label.toLowerCase().includes(query))) continue;
-      const target = field.path === root ? "section:" + root : path;
-      const location = [label, ...group].join(" / ") + (dependency(field) ? " · 有前置条件" : "");
-      rows.push([target, fieldTitle(field), location]);
-    }
-    if ("逐条发送 合并转发 按条件合并 发送方式 解析开关 输出内容".includes(query) &&
-        !rows.some(([path]) => path === modePath)) rows.unshift([modePath, "默认发送方式", "平台解析"]);
-    panel.innerHTML = rows.map(([target, title, subtitle]) =>
-      `<button type="button" data-jump="${target}"><strong>${escape(title)}</strong><small>${escape(subtitle)}</small></button>`
+    for (const [target,keywords,title] of [
+      ["test","测试链接 最近记录 调试日志 环境检查 ffmpeg","解析测试与环境检查"],
+      ["parsers","收藏 批量设置 完整解析 精简解析 纯媒体 仅文本 自定义 解析方案","平台管理"],
+      [modePath,"逐条发送 合并转发 按条件合并 发送方式","默认发送方式"],
+    ]) if (keywords.includes(query)) rows.unshift([target,title,"快捷入口"]);
+    panel.innerHTML=rows.map(([target,title,where])=>
+      `<button type="button" data-jump="${escape(target)}"><strong>${escape(title)}</strong><small>${escape(where)}</small></button>`
     ).join("") || '<div class="empty">未找到匹配的设置</div>';
   }
-
   function readControl(el) {
     const path = el.dataset.key;
     const field = fieldIndex.get(path);
@@ -519,8 +983,8 @@
     }
     if (field.secret && !val.trim()) val = get(baseline, path);
     set(draft, path, val);
-    if (path.startsWith(thresholdsPath)) updateThresholdHint();
-    if (!isCustom(path) && (field.type === "bool" || field.options)) refreshConditions();
+    if (path.startsWith(commentsPath+".")) $("presets").outerHTML=presetBar();
+    refreshConditions();
     updateStatus();
   }
   function updateChoiceList(box) {
@@ -529,12 +993,14 @@
     const original = get(baseline, path) || [];
     set(draft, path, [...new Set([...original, ...selected])].filter(v => selected.includes(v)));
     const count = box.querySelector(".choice-count");
+    refreshConditions();
     if (count) count.textContent = `已选 ${selected.length} / ${fieldIndex.get(path).options.length}`;
     updateStatus();
   }
   function handleInput(event) {
     const el = event.target;
-    if (el.id === "platformSearch") {
+    if (el.id==="testLink") testText=el.value;
+    else if (el.id === "platformSearch") {
       keyword = el.value;
       renderRows();
     } else if (el.dataset.optionSearch) {
@@ -550,64 +1016,106 @@
       readControl(el);
     }
   }
+
   function handleChange(event) {
-    const el = event.target;
-    const { toggle, output, delivery, list, key } = el.dataset;
+    if (pending || !draft) return;
+    const el=event.target;
+    const {toggle,output,delivery,hot,pick,list,key}=el.dataset;
     if (key) return readControl(el);
     if (list) return updateChoiceList(el.closest(".check-list"));
-    if (el.name === "sendMode") {
-      set(draft, modePath, el.value);
-      $("conditions").hidden = globalMode() !== 2;
-      updateThresholdHint();
-    } else if (el.id === "filter") {
-      filter = el.value;
-    } else if (toggle) {
-      setEnabled(toggle, el.checked);
-    } else if (output) {
-      setOutput(output, el.value);
-    } else if (delivery) {
-      set(draft, `${customModePath}.${delivery}`, el.value);
-    } else return;
-    if (toggle || output || delivery) {
-      const attribute = toggle ? "toggle" : output ? "output" : "delivery";
-      const id = toggle || output || delivery;
-      renderRows();
-      const target = document.querySelector(`[data-${attribute}="${id}"]`);
-      (target || $("filter")).focus({ preventScroll: true });
-    } else renderRows();
-    updateStatus();
+    if (el.id==="trialDownload") { trialDownload=el.checked; return; }
+    if (el.id==="quickDebug") {
+      draft.admin.debug=el.checked;
+      if ($("admin.debug")) $("admin.debug").checked=el.checked;
+      updateStatus();
+      return;
+    }
+    if ("example" in el.dataset || "scene" in el.dataset) {
+      const key="example" in el.dataset ? "example" : "scene";
+      const host=el.closest("#sheetContent,#preview");
+      if (key==="example") chooseExample(el.value);
+      else scene=el.value;
+      refreshPreview();
+      host.querySelector(`[data-${key}]`)?.focus({preventScroll:true});
+      return;
+    }
+    if (el.name==="sendMode" || el.id==="defaultMode") {
+      set(draft,modePath,el.value);
+      if (active==="parsers") refreshList("#defaultMode");
+      else { refreshConditions(); updateStatus(); }
+      return;
+    }
+    if (el.id==="filter") { filter=el.value; return renderRows(); }
+    if (pick || el.id==="pickPage") {
+      const ids=pick ? [pick] : matchedPlatforms().map(p=>p.id);
+      for (const id of ids) {
+        if (el.checked) picked.add(id);
+        else picked.delete(id);
+        $("row-"+id).querySelector("[data-pick]").checked=el.checked;
+        $("row-"+id).classList.toggle("picked",el.checked);
+      }
+      return updateSelection();
+    }
+    const id=toggle||output||delivery||hot;
+    if (!id) return;
+    chooseExample(id);
+    if (toggle) setEnabled(id,el.checked);
+    if (output) editOutput(id,el.value);
+    if (delivery) set(draft,customModePath+"."+id,el.value);
+    if (hot) setComments(id,el.checked);
+    refreshList(`[data-${toggle?"toggle":output?"output":delivery?"delivery":"hot"}="${id}"]`);
   }
 
   async function handleClick(event) {
-    const target = event.target.closest("button");
-    if (!event.target.closest("#bulk") && $("bulk")) $("bulk").open = false;
-    if (!event.target.closest(".global-search")) $("matches").hidden = true;
+    const target=event.target.closest("button");
+    if (!event.target.closest(".global-search")) $("matches").hidden=true;
     if (!target || pending) return;
-    const data = target.dataset;
-    if (target.id === "fullOutput") await restoreFullOutput();
-    else if (data.nav) switchSection(data.nav);
-    else if (data.jump) {
-      if (data.jump.startsWith("section:")) switchSection(data.jump.slice(8));
-      else jumpTo(data.jump);
-    } else if (data.bulk) {
-      const items = matchedPlatforms();
-      $("bulk").open = false;
-      if (!items.length) return;
-      const action = data.bulk;
-      if (items.length > 1 && !await confirmAction(`批量${action}`,
-        `此操作将修改当前筛选出的 ${items.length} 个平台。保存后生效。`, "应用到草稿")) return;
-      for (const item of items) {
-        if (action === "开启解析" || action === "关闭解析") setEnabled(item.id, action === "开启解析");
-        else set(draft, `${customModePath}.${item.id}`, action);
+    const data=target.dataset, id=target.id;
+    if (data.nav) return switchSection(data.nav);
+    if (data.jump) {
+      if ($("sheet").open) closeSheet();
+      return jumpTo(data.jump);
+    }
+    if ("close" in data) return closeSheet();
+    if ("debugTimer" in data) return toggleDebug();
+    if (data.preset) return applyProfile(data.preset);
+    if (data.expand) {
+      expanded=expanded===data.expand ? "" : data.expand;
+      chooseExample(data.expand);
+      refreshList(`[data-expand="${data.expand}"]`);
+      if (expanded) {
+        const row=$("row-"+expanded);
+        const header=document.querySelector(".platform-toolbar");
+        if (row.getBoundingClientRect().top<header.getBoundingClientRect().bottom ||
+            row.getBoundingClientRect().top>window.innerHeight-190) row.scrollIntoView({block:"start"});
       }
-      renderRows();
-      updateStatus();
-      notice(`已为 ${items.length} 个平台设置「${action}」，保存后生效。`);
-    } else if (data.clearFilter !== undefined) {
-      keyword = "";
-      filter = "all";
-      renderPlatforms();
-    } else if (data.secret) {
+      return;
+    }
+    if (data.star) {
+      setMembership("favorites",data.star,!favorited(data.star));
+      return refreshList(`[data-star="${data.star}"]`);
+    }
+    if (data.help) {
+      const field=fieldIndex.get(data.help);
+      return sheet("help",fieldTitle(field),`<p>${escape(field.hint)}</p>`);
+    }
+    if (data.revert!==undefined) {
+      changeRows()[Number(data.revert)].undo();
+      renderView();
+      return showChanges();
+    }
+    if (id==="status") return showChanges();
+    if (id==="saveSheet") { closeSheet(); return save(); }
+    if (id==="peek") return sheet("preview","消息预览",previewMarkup());
+    if (id==="batch") return openBatch();
+    if (id==="batchApply") return applyBatch();
+    if (id==="customApply") return applyCustom();
+    if (id==="clearPicked") { picked.clear(); return renderRows(); }
+    if (id==="runTest") return runTest();
+    if (id==="runCheck") return runCheck();
+    if (id==="refreshLog") return pollActivity();
+    if (data.clearFilter!==undefined) { keyword=""; filter="all"; renderPlatforms(); }
+    else if (data.secret) {
       const path = data.secret;
       const clearing = get(draft, path)?.clear;
       if (!clearing && !await confirmAction("清空已配置的凭据", "保存后将删除原值。保存前可以取消清空。", "标记清空")) return;
@@ -634,7 +1142,6 @@
       await load();
     }
   }
-
   function valueError(field, value) {
     const { min, max } = field.slider || field;
     if (["int", "float"].includes(field.type)) {
@@ -656,13 +1163,15 @@
   function busy(value) {
     pending = value;
     $("view").inert = value;
+    $("preview").inert = value;
+    tickDebug();
     $("reload").disabled = value;
     $("search").disabled = value;
     updateStatus();
   }
   async function readSettings() {
     const data = unwrap(await bridge.apiGet("settings", {}));
-    if (!data?.schema?.parsers || !data.config || !data.revision) throw new Error("面板与插件版本不一致，请重载插件并重新打开面板。");
+    if (!data?.schema?.parsers?.items?.favorites || !data?.config?.message?.hot_comments?.overrides || !data.config || !data.revision) throw new Error("面板与插件版本不一致，请重载插件并重新打开面板。");
     schema = data.schema;
     baseline = data.config;
     providers = data.providers || [];
@@ -676,8 +1185,11 @@
     const aliases = { bilibili: "b站 b 站 哔哩哔哩 b23", xiaohongshu: "小红书 xhs rednote", twitter: "推特", youtube: "油管", wechat: "公众号 微信视频号", netease: "网易云" };
     platforms = list.options.map((id, index) => {
       const name = list.labels?.[index] || id;
-      return { id, name, index, video: videos.includes(id), search: [id, name, aliases[id]].join(" ").toLowerCase() };
+      return { id, name, index, comments: fieldIndex.get(excludedPath).options.includes(id), video: videos.includes(id), search: [id, name, aliases[id]].join(" ").toLowerCase() };
     });
+    setDebug(data.debug);
+    records=[]; checks=[]; job=null; lastTest="";
+    picked.clear();
     renderView();
   }
 
@@ -698,11 +1210,9 @@
       }
       set(patch, path, value);
     }
-    const warnings = [];
-    if (!platforms.some(p => enabled(p.id))) warnings.push("全部平台已关闭，将停止解析新链接。");
-    if (!draft.trigger.auto_parse && !draft.trigger.keywords?.length) warnings.push("自动解析已关闭，且没有手动触发关键词。");
-    if (draft.permissions.whitelist.enable && !draft.permissions.whitelist.user?.length && !draft.permissions.whitelist.group?.length)
-      warnings.push("白名单已开启，名单内没有用户或群组。");
+    const warnings = risks().map(([text])=>text);
+    if (job) warnings.push("保存后重载会终止正在进行的测试。");
+    if (until>Date.now()) warnings.push("重载会结束临时调试。");
     if (warnings.length && !await confirmAction("确认保存当前配置", warnings.join(" "), "继续保存")) return;
     notice();
     busy(true);
@@ -726,7 +1236,7 @@
       else if (result.reloaded) notice("配置已保存，媒体解析中枢已重载。", "success");
       else notice("配置已保存。请在 AstrBot 插件管理中重载「媒体解析中枢」使设置生效。", "warning");
     } catch (error) {
-      notice(error.message || "保存失败，草稿已保留。", "error");
+      notice(error.message || "保存失败，草稿已保留。", "error","reload","重新读取");
     } finally {
       busy(false);
     }
@@ -758,18 +1268,19 @@
   document.querySelectorAll("[data-icon]").forEach(node => node.innerHTML = icon(node.dataset.icon));
   document.addEventListener("click", handleClick);
   $("view").addEventListener("input", handleInput);
-  $("view").addEventListener("change", handleChange);
+  document.addEventListener("change", handleChange);
+  setInterval(tickDebug,1000);
   $("search").addEventListener("input", searchEverything);
   $("search").addEventListener("focus", searchEverything);
   document.addEventListener("keydown", event => {
-    if ($("confirm").open || event.isComposing) return;
+    if ($("confirm").open || $("sheet").open || event.isComposing) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
       save();
     } else if (event.key === "Escape") {
       if (!$("matches").hidden) $("matches").hidden = true;
       else if (document.body.classList.contains("drawer")) openMenu(false);
-      else if ($("bulk")) $("bulk").open = false;
+      else if (expanded && active==="parsers") { expanded=""; renderRows(); }
     } else if (event.key === "/" && !event.target.matches("input, textarea, select")) {
       event.preventDefault();
       openMenu(true);

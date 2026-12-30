@@ -12,6 +12,7 @@ import aiohttp
 
 from .core.logger import logger
 from .core.diagnostics import ParseTrace
+from .core.panel_tools import PanelTools
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.message_components import Image, Plain, Reply
@@ -72,7 +73,7 @@ if _plugin_directory.parent.name in {"plugins", "reserved_plugins"}:
     "astrbot_plugin_media_hub",
     "Q-Feng-Q",
     "聚合解析平台分享内容，发送视频、音频、图片与文本",
-    "1.19.2",
+    "1.20.0",
 )
 class VideoParserPlugin(Star):
     def __init__(self, context: Context, config: dict):
@@ -139,6 +140,7 @@ class VideoParserPlugin(Star):
         self._start_expired_cache_cleanup()
         from .core.webui import register_webui
 
+        self.panel = PanelTools(self)
         register_webui(self)
 
     async def initialize(self) -> None:
@@ -159,6 +161,7 @@ class VideoParserPlugin(Star):
             )
 
     async def terminate(self) -> None:
+        await self.panel.close()
         reaction_tasks = list(self._reaction_tasks)
         for task in reaction_tasks:
             task.cancel()
@@ -197,7 +200,7 @@ class VideoParserPlugin(Star):
     def _schedule_delayed_cleanup(self, files, delay: int):
         files = list(files)
         marked = mark_files_expire_after(files, delay)
-        if marked and self.config_manager.admin.debug_mode:
+        if marked and self.config_manager.admin.debug_active:
             logger.debug(f"已写入 {marked} 个媒体缓存子目录的过期标记")
         task = asyncio.create_task(self._delayed_cleanup(files, delay))
         self._cleanup_tasks.add(task)
@@ -419,7 +422,7 @@ class VideoParserPlugin(Star):
             parser_name = getattr(parser, "name", "")
             if cfg.parser_output.controller_has_any_output(parser_name):
                 filtered.append((link, parser))
-            elif cfg.admin.debug_mode:
+            elif cfg.admin.debug_active:
                 self.logger.debug(
                     f"控制器 {parser_name} 的文本元数据和富媒体均关闭，跳过链接: {link}"
                 )
@@ -889,12 +892,12 @@ class VideoParserPlugin(Star):
     ) -> bool:
         """每次通过过滤的解析请求只发送一次开场语。"""
         if not self.config_manager.message.opening.enabled:
-            if self.config_manager.admin.debug_mode:
+            if self.config_manager.admin.debug_active:
                 self.logger.debug(f"开场语未发送，配置已关闭: {link}")
             return False
         msg_text = str(content or "").strip()
         if not msg_text:
-            if self.config_manager.admin.debug_mode:
+            if self.config_manager.admin.debug_active:
                 self.logger.debug(f"开场语未发送，内容为空: {link}")
             return False
         try:
@@ -904,7 +907,7 @@ class VideoParserPlugin(Star):
         except Exception as exc:
             self.logger.warning(f"发送开场语失败: {link}, 错误: {exc}")
             return False
-        if self.config_manager.admin.debug_mode:
+        if self.config_manager.admin.debug_active:
             self.logger.debug(f"已为解析链接发送开场语: {link}")
         return True
 
@@ -1003,11 +1006,10 @@ class VideoParserPlugin(Star):
                 processed_metadata_list = await asyncio.gather(
                     *(process_single(metadata) for metadata in metadata_list)
                 )
-            elif cfg.admin.debug_mode:
+            else:
                 trace.step("仅文本输出，跳过下载")
 
-            if trace.enabled:
-                trace.media_status(processed_metadata_list)
+            trace.media_status(processed_metadata_list)
 
             if cfg.translation.summary_categories - {"repository"}:
                 await self.content_summarizer.apply(processed_metadata_list, self._event_context(event))
@@ -1046,8 +1048,9 @@ class VideoParserPlugin(Star):
                 trace.step("发送归档")
                 await self.message_sender.send_zip_result(event, archive_path)
                 archive_sent = True
+                trace.status, trace.target = "success", ""
                 trace.outcome = "归档已发送"
-                if cfg.admin.debug_mode:
+                if cfg.admin.debug_active:
                     self.logger.debug("ZIP归档发送完成")
                 return
 
@@ -1082,6 +1085,7 @@ class VideoParserPlugin(Star):
             )
 
             if not build_result.link_metadata:
+                trace.status, trace.target = "warning", "message"
                 trace.outcome = "没有可发送的内容，请检查下载状态和输出设置"
                 await event.send(
                     event.plain_result(
@@ -1115,9 +1119,9 @@ class VideoParserPlugin(Star):
                 image_send_mode=cfg.message.media_display.image_send_mode,
                 quote_message_id=quote_source_message_id if settings.quote_user_message else "",
             )
-            if trace.enabled:
-                trace.delivery_status(processed_metadata_list, failed_sends)
+            trace.delivery_status(processed_metadata_list, failed_sends)
         except ArchiveSizeLimitError as exc:
+            trace.status, trace.target = "error", "message.archive.max_total_size_mb"
             trace.outcome = "归档大小超限"
             self.logger.warning(f"拒绝创建超出预算的ZIP归档: {exc}")
             try:
@@ -1294,7 +1298,7 @@ class VideoParserPlugin(Star):
 
     @filter.event_message_type(EventMessageType.ALL)
     async def auto_parse(self, event: AstrMessageEvent):
-        async with ParseTrace(event, self.config_manager.admin) as trace:
+        async with ParseTrace(event, self.config_manager.admin, self.panel.history) as trace:
             await self._handle_message(event, trace)
 
     async def _handle_message(self, event: AstrMessageEvent, trace: ParseTrace) -> None:
@@ -1312,6 +1316,8 @@ class VideoParserPlugin(Star):
             return
 
         if not cfg.permission.check(is_private, sender_id, group_id):
+            trace.consider(event.message_str or "")
+            trace.target = "permissions"
             trace.outcome = "权限检查未通过，请检查用户和群组名单"
             return
 
@@ -1351,13 +1357,12 @@ class VideoParserPlugin(Star):
         raw = getattr(event.message_obj, "raw_message", None)
         parse_text = self._message_with_cards(components, original_message_text, raw)
         trace.step("检查触发条件", f"消息段 {len(components)} 个，已启用 {len(self.parser_manager.parsers)} 个解析器")
-        if trace.chat:
-            explicit = command in cfg.trigger.keywords or (
-                cfg.trigger.has_keyword(command) and any(isinstance(comp, Reply) for comp in components)
-            )
-            await trace.begin_output(
-                parse_text, force=zip_requested or explicit or has_share_card(components, raw),
-            )
+        explicit = command in cfg.trigger.keywords or (
+            cfg.trigger.has_keyword(command) and any(isinstance(comp, Reply) for comp in components)
+        )
+        trace.consider(parse_text, force=zip_requested or explicit or has_share_card(components, raw))
+        if trace.chat and trace.interested:
+            await trace.begin_output(force=True)
         if not cfg.parser_output.has_any_output():
             trace.outcome = "所有平台均已关闭"
             return
@@ -1377,6 +1382,7 @@ class VideoParserPlugin(Star):
                 return
         else:
             if not cfg.trigger.should_parse(original_message_text or parse_text):
+                trace.target = "trigger.auto_parse"
                 trace.outcome = "自动解析已关闭且未命中触发关键词"
                 await self.admin_cookie_assist.handle_admin_reply(event, self.bilibili_auth_runtime)
                 return
@@ -1403,7 +1409,7 @@ class VideoParserPlugin(Star):
                     if reply_message_id:
                         quote_source_message_id = reply_message_id
                     links_with_parser = self._filter_links_by_output(links_with_parser)
-                    if links_with_parser and cfg.admin.debug_mode:
+                    if links_with_parser and cfg.admin.debug_active:
                         self.logger.debug(
                             f"通过回复触发解析，提取到 {len(links_with_parser)} 个链接"
                         )
@@ -1417,10 +1423,9 @@ class VideoParserPlugin(Star):
                     )
                     return
 
-        if trace.enabled:
-            await trace.begin_output(force=True)
-            names = "、".join(dict.fromkeys(parser.name for _, parser in links_with_parser))
-            trace.step("识别完成", f"{len(links_with_parser)} 条链接，平台 {names}")
+        await trace.begin_output(force=True)
+        trace.platforms = list(dict.fromkeys(parser.name for _, parser in links_with_parser))
+        trace.step("识别完成", f"{len(links_with_parser)} 条链接")
         rate_limit_user_key = ParseRecordManager.build_user_key(
             event.get_platform_name(),
             sender_id,
@@ -1434,15 +1439,16 @@ class VideoParserPlugin(Star):
             )
         else:
             blocked_links = []
-        if blocked_links and cfg.admin.debug_mode:
+        if blocked_links and cfg.admin.debug_active:
             for blocked in blocked_links:
                 self.logger.debug(
                     f"解析频率限制跳过链接: {blocked.link}, "
                     f"解析器={blocked.parser_name}, 原因={blocked.reason}"
                 )
         if not links_with_parser:
+            trace.target = "parse_rate_limit"
             trace.outcome = "全部链接触发频率限制"
-            if cfg.admin.debug_mode:
+            if cfg.admin.debug_active:
                 self.logger.debug("所有可解析链接均被解析频率限制拦截")
             if zip_requested:
                 await event.send(
@@ -1463,7 +1469,7 @@ class VideoParserPlugin(Star):
                     event, cfg.message.opening.content, links_with_parser[0][0],
                 )
 
-            if cfg.admin.debug_mode:
+            if cfg.admin.debug_active:
                 self.logger.debug(f"提取到 {len(links_with_parser)} 个可解析链接")
 
             trace.step("解析作品", f"通过检查 {len(links_with_parser)} 条，限频 {len(blocked_links)} 条")
@@ -1486,8 +1492,9 @@ class VideoParserPlugin(Star):
                     )
                 self._trigger_bilibili_cookie_assist_if_needed()
                 if not metadata_list:
+                    trace.status, trace.target = "warning", "platform:" + trace.platforms[0]
                     trace.outcome = "解析器未返回作品，可能已跳过或暂不可用"
-                    if cfg.admin.debug_mode:
+                    if cfg.admin.debug_active:
                         self.logger.debug("解析后未获得任何元数据")
                     if zip_requested:
                         await event.send(
@@ -1495,9 +1502,8 @@ class VideoParserPlugin(Star):
                         )
                     return
                 self._apply_output_flags(metadata_list)
-                if trace.enabled:
-                    failures = sum(bool(item.get("error")) for item in metadata_list)
-                    trace.step("解析完成", f"结果 {len(metadata_list)} 条，失败 {failures} 条")
+                failures = sum(bool(item.get("error")) for item in metadata_list)
+                trace.step("解析完成", f"结果 {len(metadata_list)} 条，失败 {failures} 条")
                 if zip_requested:
                     # 归档是独立导出能力，不继承聊天展示的仅文本/仅媒体开关。
                     for metadata in metadata_list:
@@ -1518,8 +1524,9 @@ class VideoParserPlugin(Star):
                 )
 
                 if not has_valid_metadata:
+                    trace.target = "platform:" + trace.platforms[0]
                     trace.outcome = "当前输出设置下没有可发送的内容"
-                    if cfg.admin.debug_mode:
+                    if cfg.admin.debug_active:
                         self.logger.debug(
                             "解析后未获得任何有效元数据（可能是直播链接或解析失败）"
                         )
