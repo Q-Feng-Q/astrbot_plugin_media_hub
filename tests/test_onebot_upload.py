@@ -169,6 +169,32 @@ class OneBotFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(base64.b64decode(encoded[9:], validate=True), self.path.read_bytes())
         self.assertNotIn(encoded, str(self.trace.steps))
 
+    async def test_generic_private_1200_without_path_wording_tries_portable_sources(self):
+        self.chat.group = ""
+        self.chat.bot.call_action.side_effect = [
+            {"status": "failed", "retcode": "1200", "wording": "上传失败"},
+            refused("unsupported"), {"file_id": "uploaded"},
+        ]
+        self.assertEqual(await self.deliver(), 0)
+        attempts = self.chat.bot.call_action.await_args_list
+        self.assertEqual([item.args[0] for item in attempts],
+                         ["upload_private_file", "upload_file_stream", "upload_private_file"])
+        encoded = attempts[-1].kwargs["file"]
+        self.assertTrue(encoded.startswith("base64://"))
+        self.assertEqual(base64.b64decode(encoded[9:], validate=True), self.path.read_bytes())
+        self.assertFalse(any(isinstance(p, (File, Video)) for p in self.chat.parts))
+        self.assertIn("返回码 1200", str(self.trace.steps))
+
+    async def test_inline_video_timeout_does_not_fall_through_to_original_path(self):
+        self.chat.bot.call_action.side_effect = [
+            refused("操作失败"), refused("unsupported"), refused("上传失败"), NetworkError("timeout"),
+        ]
+        self.assertEqual(await self.deliver(), 1)
+        self.assertEqual(self.chat.bot.call_action.await_count, 4)
+        self.assertEqual(self.chat.bot.call_action.await_args.args[0], "send_group_msg")
+        self.assertFalse(any(isinstance(p, (File, Video)) for p in self.chat.parts))
+        self.assertIn("未确认送达", self.trace.send_issue)
+
     async def test_large_file_skips_inline_and_ambiguous_inline_never_resubmits(self):
         self.chat.bot.call_action.side_effect = [refused("ENOENT"), refused()]
         with patch.object(onebot_video, "INLINE_BYTES", self.path.stat().st_size - 1):

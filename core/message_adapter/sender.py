@@ -1,6 +1,7 @@
 """消息发送封装，统一不同会话场景下的发送行为。"""
 
 import asyncio
+import copy
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -36,7 +37,43 @@ class MessageDeliveryError(RuntimeError):
 
 
 def _response_text(error: Exception) -> str:
-    return str(getattr(error, "result", None) or error).casefold()
+    response = getattr(error, "result", None)
+    if isinstance(response, dict):
+        fields = ("message", "msg", "wording", "error", "reason")
+        info = [str(response.get(k) or "")[:1024] for k in fields]
+        data = response.get("data")
+        if isinstance(data, dict):
+            info.extend(str(data.get(k) or "")[:1024] for k in fields)
+        elif isinstance(data, str):
+            info.append(data[:1024])
+        return " ".join(info).casefold()
+    return str(error)[:1024].casefold()
+
+
+def _code(error: Exception) -> str:
+    response = getattr(error, "result", None)
+    value = str(response.get("retcode")) if isinstance(response, dict) else ""
+    return value if value.isdecimal() and len(value) < 10 else ""
+
+
+def _rejection_detail(error: Exception) -> str:
+    code = _code(error)
+    reason = "无法读取路径" if _path_error(error) else "接口拒绝"
+    return reason + (f" · 返回码 {code}" if code else "")
+
+
+def _try_new_source(error: Exception) -> bool:
+    """仅在调用方确认拒绝后检查。1200 是通用错误，不能要求必须含有文件路径字样。"""
+    if _path_error(error):
+        return True
+    text = _response_text(error)
+    if _code(error) != "1200":
+        return False
+    if "base64" in text or "file://" in text:
+        return True
+    return not any(token in text for token in (
+        "unsupported", "not supported", "不支持", "权限不足", "无权发送", "禁止发送", "被禁言",
+    ))
 
 
 def _unconfirmed(error: Exception) -> bool:
@@ -74,10 +111,16 @@ class _Delivery:
     transport: str = "自动"
     attachments: dict[int, File] = field(default_factory=dict)
     videos: dict[int, VideoDelivery] = field(default_factory=dict)
+    staged: dict[str, str] = field(default_factory=dict)
+    direct_rejected: set[str] = field(default_factory=set)
+    forwarded: bool = False
+    split_video: bool = False
+    unpacked: bool = False
     succeeded: int = 0
     errors: list[tuple[str, Exception]] = field(default_factory=list)
     skipped: dict[int, Plain] = field(default_factory=dict)
     sent_images: int = 0
+    sent_videos: int = 0
     failed_images: int = 0
     retry: Optional[RetryBook] = None
     rejected: list[RetryFile] = field(default_factory=list)
@@ -106,6 +149,7 @@ class _Delivery:
             return
         self.succeeded += 1
         self.sent_images += sum(isinstance(part, Image) for part in actual)
+        self.sent_videos += sum(isinstance(part, Video) for part in actual)
         if self.retry:
             if isinstance(receipt, dict):
                 receipt = receipt.get("message_id")
@@ -126,12 +170,18 @@ class _Delivery:
         if self.trace is not None:
             self.trace.step(phase, detail)
 
+    def delivery_mode(self) -> str:
+        if self.unpacked:
+            return "部分转发被拒，逐条补发" if self.forwarded else "转发被拒，逐条补发"
+        if self.forwarded:
+            return "图文合并，视频另发" if self.split_video else "合并转发"
+        return ""
+
     def fail(self, kind: str, error: Exception) -> None:
         self.errors.append((kind, error))
         reason = "未确认送达" if _unconfirmed(error) else "发送失败"
-        code = getattr(error, "result", None)
-        code = code.get("retcode") if isinstance(code, dict) else None
-        detail = kind + (f" · 协议返回码 {code}" if isinstance(code, int) else "")
+        code = _code(error)
+        detail = kind + (f" · 协议返回码 {code}" if code else "")
         self.step(reason, detail)
         logger.warning(f"{detail} · {reason}（{type(error).__name__}）")
 
@@ -402,17 +452,6 @@ class MessageSender:
         if report.transport == "仅 AstrBot" or not onebot_video.can_upload(event, part):
             return await self._post(event, [part], [], report.timeout)
 
-        async def stage():
-            report.step("准备分块上传", "传输到协议端临时目录")
-            try:
-                return await asyncio.wait_for(
-                    onebot_video.stage_file(event, part.file_, report.step, report.timeout),
-                    report.timeout or None,
-                )
-            except Exception as exc:
-                report.step("分块暂存不可用", type(exc).__name__)
-                return ""
-
         async def upload(source, label):
             report.step("上传群文件" if event.get_group_id() else "上传私聊文件", label)
             return await asyncio.wait_for(
@@ -420,12 +459,12 @@ class MessageSender:
             )
 
         sources = []
-        remote = ""
-        unreadable = False
+        remote = report.staged.get(part.file_, "")
+        change_source = False
         if report.transport == "分块优先":
-            remote = await stage()
-            if remote:
-                sources.append((remote, "协议端暂存"))
+            remote = await onebot_video.stage_once(event, part.file_, report)
+        if remote:
+            sources.append((remote, "协议端暂存"))
         if part.url:
             sources.append((part.url, "媒体中转"))
         sources.append((str(Path(part.file_).resolve()), "本地路径"))
@@ -436,34 +475,56 @@ class MessageSender:
             except Exception as exc:
                 if not self._explicitly_rejected(exc):
                     raise
-                result = getattr(exc, "result", None)
-                code = result.get("retcode") if isinstance(result, dict) else None
-                why = "无法读取路径" if _path_error(exc) else "接口拒绝"
-                report.step("文件上传被拒", why + (f" · 返回码 {code}" if isinstance(code, int) else ""))
-                if label == "本地路径" and _path_error(exc):
-                    unreadable = True
-                    if report.transport == "自动":
-                        remote = await stage()
+                report.step("文件上传被拒", _rejection_detail(exc))
+                if label == "本地路径" and _try_new_source(exc):
+                    change_source = True
+                    if not remote and report.transport == "自动":
+                        remote = await onebot_video.stage_once(event, part.file_, report)
                         if remote:
                             sources.append((remote, "协议端暂存"))
-        if unreadable and not remote:
+        if change_source:
             # 一次只让一个小视频占用整包编码内存。大文件仍由分块、共享目录或中转处理。
             async with self.inline_video_lock:
-                try:
-                    encoded = await onebot_video.encode_small_file(part.file_)
-                except OSError:
-                    encoded = ""
+                encoded = await onebot_video.encode_small_file(part.file_)
                 if encoded:
                     try:
                         return await upload(encoded, "文件内容直传")
                     except Exception as exc:
                         if not self._explicitly_rejected(exc):
                             raise
-                        report.step("文件内容直传被拒", type(exc).__name__)
+                        report.step("文件内容直传被拒", _rejection_detail(exc))
+                    # 两种文件来源都被拒时，直接使用可播放的视频段，避免再次提交无效路径。
+                    try:
+                        return await self._video_segment(event, encoded, report)
+                    except Exception as exc:
+                        if not self._explicitly_rejected(exc):
+                            raise
+                        report.step("视频内容直传被拒", _rejection_detail(exc))
+                        report.direct_rejected.add(part.file_)
                     finally:
                         del encoded
         report.step("切换发送方式", "专用上传被拒，改用 AstrBot 文件组件")
         return await self._post(event, [part], [], report.timeout)
+
+    @staticmethod
+    async def _video_segment(event, source: str, report: _Delivery):
+        report.step("发送视频", "视频内容直传" if source.startswith("base64://") else "协议端暂存")
+        return await onebot_video.send_segments(
+            event, [{"type": "video", "data": {"file": source}}], forward=False, timeout=report.timeout,
+        )
+
+    async def _portable_video(self, event, attachment: File, report: _Delivery):
+        """文件接口与宿主视频组件都明确失败后，直接向 OneBot 提交独立可播放视频。"""
+        local = attachment.file_
+        if local not in report.direct_rejected:
+            async with self.inline_video_lock:
+                source = await onebot_video.encode_small_file(local)
+                if source:
+                    return await self._video_segment(event, source, report)
+        remote = await onebot_video.stage_once(event, local, report)
+        if remote:
+            return await self._video_segment(event, onebot_video.remote_uri(remote), report)
+        return None
 
     async def _send_video(self, event, video: Video, report: _Delivery) -> None:
         """单发与被拒后的补发共用策略。没有明确拒绝时绝不切换格式重试。"""
@@ -497,20 +558,92 @@ class MessageSender:
                         report.step("切换发送方式", f"{kind}被明确拒绝，改发{attempts[0][0]}")
                         logger.info(f"协议端拒绝{kind}，改发{attempts[0][0]}")
                         continue
+                    if report.transport != "仅 AstrBot" and onebot_video.can_upload(event, attachment):
+                        try:
+                            receipt = await self._portable_video(event, attachment, report)
+                        except Exception as direct_error:
+                            if not self._explicitly_rejected(direct_error):
+                                report.fail("视频", direct_error)
+                                return
+                            exc = direct_error
+                        else:
+                            if receipt is not None:
+                                report.confirm([video], receipt)
+                                return
                     if report.retry and attachment is not None:
                         path = getattr(attachment, "file_", "") or getattr(video, "path", "")
                         if path:
                             report.rejected.append(RetryFile("video", str(path), attachment.name, info.size_mb))
                 report.fail(kind, exc)
                 return
-            report.confirm([part], receipt)
+            report.confirm([video], receipt)
             return
+
+    async def _post_video_forward(self, event, forward: Nodes, report: _Delivery, tokens):
+        """优先保留整条合并转发。只有明确未送达且能更换视频来源时，才再提交一次。"""
+        messages = (await forward.to_dict())["messages"]
+        async with self.inline_video_lock:
+            await onebot_video.prepare_forward(event, forward, messages, report, _ONEBOT_IMAGE_BATCH_BYTES)
+            try:
+                receipt = await onebot_video.send_segments(event, messages, forward=True, timeout=report.timeout)
+            except Exception as exc:
+                if not self._explicitly_rejected(exc) or not _try_new_source(exc):
+                    raise
+                report.step("合并转发被拒", _rejection_detail(exc))
+                messages = copy.deepcopy(messages)
+                changed = await onebot_video.prepare_forward(
+                    event, forward, messages, report, _ONEBOT_IMAGE_BATCH_BYTES, retry=True,
+                )
+                if not changed:
+                    raise
+                receipt = await onebot_video.send_segments(event, messages, forward=True, timeout=report.timeout)
+        if tokens and receipt.get("message_id"):
+            await self._bind_originals(str(receipt["message_id"]), tokens)
+        return receipt
 
     async def _send_rejected_packet(
         self, event: AstrMessageEvent, forward: Nodes, report: _Delivery,
         prepared_tokens: Optional[dict[int, str]] = None,
     ) -> None:
         """只补发被明确拒绝的一批，原图索引、附件和失败计数延续到子项。"""
+        videos = [p for node in forward.nodes for p in node.content if isinstance(p, Video)]
+        if videos:
+            body = []
+            for node in forward.nodes:
+                other = [p for p in node.content if not isinstance(p, Video)]
+                if other:
+                    clean = Node(name=node.name, uin=node.uin, content=[])
+                    clean.content.extend(other)
+                    body.append(clean)
+            if len(body) >= 2:
+                report.split_video = True
+                report.step("保留图文合并", f"图文 {len(body)} 项，视频 {len(videos)} 项另发")
+                combined = Nodes(body)
+                tokens = list(dict.fromkeys((prepared_tokens or {}).values()))
+                try:
+                    if report.transport != "仅 AstrBot" and onebot_video.can_send(event):
+                        payload = await combined.to_dict()
+                        receipt = await onebot_video.send_segments(
+                            event, payload["messages"], forward=True, timeout=report.timeout,
+                        )
+                        if tokens and receipt.get("message_id"):
+                            await self._bind_originals(str(receipt["message_id"]), tokens)
+                    else:
+                        receipt = await self._post(event, [combined], tokens, report.timeout)
+                except Exception as exc:
+                    if self._explicitly_rejected(exc):
+                        report.step("图文合并被拒", _rejection_detail(exc))
+                        await self._send_rejected_packet(event, combined, report, prepared_tokens)
+                    else:
+                        report.fail_packet("图文合并转发", exc, [combined])
+                else:
+                    report.confirm([combined], receipt)
+                    report.forwarded = True
+                    report.step("图文合并已发送", f"{len(body)} 项")
+                for video in videos:
+                    await self._send_video(event, video, report)
+                return
+        report.unpacked = True
         logger.warning("协议端拒绝合并转发，本批改为逐条发送")
         report.step("逐条补发", f"协议端拒绝转发，本批 {len(forward.nodes)} 项")
         for node in forward.nodes:
@@ -546,6 +679,9 @@ class MessageSender:
                 if tokens:
                     await self._bind_originals(receipt, tokens)
                 report.confirm(content, receipt)
+                if forward:
+                    report.forwarded = True
+                    report.step("合并转发已发送", f"{len(content[0].nodes)} 项")
                 return
 
         prepared = {} if self.page_tokens and forward else None
@@ -555,9 +691,13 @@ class MessageSender:
                 quote_message_id = ""
             has_video = forward and any(isinstance(c, Video) for n in packet[0].nodes for c in n.content)
             try:
-                receipt = await self._post(event, packet, tokens, report.timeout if has_video else 0)
+                if has_video and report.transport != "仅 AstrBot" and onebot_video.can_send(event):
+                    receipt = await self._post_video_forward(event, packet[0], report, tokens)
+                else:
+                    receipt = await self._post(event, packet, tokens, report.timeout if has_video else 0)
             except Exception as exc:
                 if forward and self._explicitly_rejected(exc):
+                    report.step("转发未送达", _rejection_detail(exc))
                     await self._send_rejected_packet(event, packet[0], report, prepared)
                 else:
                     kind = "含视频的合并转发" if has_video else "合并转发" if forward else {
@@ -566,6 +706,9 @@ class MessageSender:
                     report.fail_packet(kind, exc, packet)
             else:
                 report.confirm(packet, receipt)
+                if forward:
+                    report.forwarded = True
+                    report.step("合并转发已发送", f"{len(packet[0].nodes)} 项")
 
     async def _try_send_content(
         self, event: AstrMessageEvent, content: List[Any], *, quote_message_id: str = "",
@@ -578,6 +721,9 @@ class MessageSender:
     async def _finish_delivery(self, event: AstrMessageEvent, report: _Delivery) -> None:
         if report.trace:
             report.trace.has_delivery = report.succeeded > 0
+            report.trace.send_mode = report.delivery_mode()
+            if report.videos:
+                report.step("视频送达", f"视频 {report.sent_videos}/{len(report.videos)}")
             skipped = len(report.skipped)
             total = report.sent_images + report.failed_images + skipped
             if total:
@@ -723,6 +869,7 @@ class MessageSender:
                         standalone.append(content)
                     elif isinstance(part, Video) and id(part) in separate_videos:
                         split_video = True
+                        report.split_video = True
                         size = report.videos[id(part)].size_mb
                         report.step("视频单发", f"{size:.1f} MB 达到转发拆分阈值")
                         standalone.append(content)

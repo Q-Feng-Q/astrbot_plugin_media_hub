@@ -99,6 +99,22 @@ class PanelUiTests(unittest.TestCase):
         self.find("#defaultMode").select_option("不聚合")
         self.assertIn("引用原消息", self.find("#preview").inner_text())
 
+    def test_bilibili_merged_preview_keeps_cards_and_video_together(self):
+        self.find("#defaultMode").select_option("全部聚合")
+        self.find("[data-example]").select_option("bilibili")
+        self.find("[data-scene]").select_option("video")
+        self.nav("message")
+        self.find('[data-key="message.text_metadata.render_to_image"]').check()
+        self.assertEqual(self.find("#preview .forward .render-card").count(), 1)
+        self.assertIn("热评", self.find("#preview .forward .render-card").inner_text())
+        self.find('[data-key="message.text_metadata.show_render_details"]').check()
+        self.find('[data-key="message.text_metadata.render_separate_sections"]').check()
+        self.assertEqual(self.find("#preview .forward").count(), 1)
+        self.assertEqual(self.find("#preview .forward .render-card").count(), 2)
+        self.assertEqual(self.find("#preview .forward .sample-video").count(), 1)
+        self.assertIn("合并转发 · 含视频", self.find("#preview").inner_text())
+        self.assertEqual(self.find("#preview .conversation > .attachment").count(), 0)
+
     def test_failed_reload_survives_refresh_and_successful_retry(self):
         self.nav("message")
         self.find('[data-key="message.quote_user_message"]').click()

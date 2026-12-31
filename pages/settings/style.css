@@ -339,6 +339,9 @@ button.row-info { min-height: 57px; }
 .forward > strong { display: block; font-size: 13px; color: var(--primary); padding-bottom: 9px; }
 .forward .bubble { border-top: 1px solid var(--line); padding: 7px 0; border-radius: 0; }
 .render-card { background: #fff0f2; color: #733d5d; padding: 12px; }
+.render-card > .comments { display: grid; gap: 4px; margin-top: 4px; border-top: 1px solid #8883; padding-top: 7px; }
+.render-card .comments strong, .render-card.comments strong { color: inherit; }
+.forward .render-card { border: 0; border-radius: 7px; padding: 9px 10px; margin-bottom: 6px; }
 .render-card.theme-1 { background: #eff1f3; color: #30303c; }
 .render-card.theme-2 { background: #203654; color: #eff6ff; }
 .render-card.theme-3 { background: #f6ecdd; color: #50391f; }

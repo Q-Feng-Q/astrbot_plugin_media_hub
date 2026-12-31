@@ -80,6 +80,7 @@ class ParseTrace(Activity):
         self.status = "skip"
         self.target = "parsers"
         self.send_issue = ""
+        self.send_mode = ""
         self.send_advice = ""
         self.send_target = "message.packing.mode"
         self.started = False
@@ -181,6 +182,8 @@ class ParseTrace(Activity):
                 status.append(f"发送失败 {failed_sends} 项")
         else:
             status.append("已发送失败提示" if errors == len(items) else "已发送结果")
+            if self.send_mode and errors != len(items):
+                status[-1] += f"（{self.send_mode}）"
         self.outcome = "，".join(status)
         self.status = "success"
         self.target = ""

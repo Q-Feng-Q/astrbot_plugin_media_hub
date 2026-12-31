@@ -510,7 +510,7 @@
     [fieldsPath]:"只显示作品实际提供的字段，AI 总结需另行启用。",
     "message.hot_comments.count":"0 关闭所有热评。各平台可单独调整。",
     "message.media_display.video_send_mode":"单发大视频或转发被拒后补发时，也使用这个格式。",
-    "message.media_display.onebot_video_transport":"默认优先上传群文件或私聊文件。跨容器无法共享路径时，可选分块优先。",
+    "message.media_display.onebot_video_transport":"合并转发时小视频可直接随消息上传。跨容器无法共享目录时，可选分块优先。",
     "message.media_display.forward_video_limit_mb":"达到此大小时视频单发，正文和热评仍可合并。填 0 关闭拆分。",
     "message.media_display.audio_send_mode":"音频始终单独发送。",
     "message.media_display.interleave_images":"适用于支持图文混排的文章。",
@@ -759,12 +759,16 @@
       show("original_link") && `<span class="fake-link">${nameOf(id)} · 原始链接 ↗</span>`,
     ].filter(Boolean).join("") : "";
     const card = meta.render_to_image && text && !!body;
-    const picture = `<div class="scenery" aria-hidden="true"><i></i>${hasClip?icon("play",29):""}</div>`;
+    const picture = `<div class="scenery" aria-hidden="true"><i></i></div>`;
     const nodes = [];
-    if (body) nodes.push(`<div class="bubble ${card?"render-card theme-"+fieldIndex.get("message.text_metadata.render_style").options.indexOf(meta.render_style):""}">
+    const cardClass = meta.render_to_image ? "render-card theme-"+fieldIndex.get("message.text_metadata.render_style").options.indexOf(meta.render_style) : "";
+    const combineComments = card && comments && !meta.render_separate_sections;
+    const sampleComment = `<strong>热评 · 最多 ${escape(comments)} 条</strong><span>小雨　这期我喜欢！</span>`;
+    if (body) nodes.push(`<div class="bubble ${cardClass}">
       ${card && meta.render_layout==="分享卡" && meta.share_cover && rich && !audio ? picture : ""}${body}
+      ${combineComments?`<div class="comments">${sampleComment}</div>`:""}
       ${card?`<small>${escape(meta.render_layout)} · ${escape(meta.render_style)}</small>`:""}</div>`);
-    if (comments) nodes.push(`<div class="bubble comments"><strong>热评 · 最多 ${escape(comments)} 条</strong><span>小雨　这期我喜欢！</span></div>`);
+    if (comments && !combineComments) nodes.push(`<div class="bubble comments ${cardClass}">${sampleComment}</div>`);
     const cut = packing.thresholds;
     const mode = effectiveMode(id);
     const limit = draft.download.large_video_threshold_mb;
@@ -772,15 +776,16 @@
     const separate = hasClip && media.forward_video_limit_mb>0 && size>=media.forward_video_limit_mb;
     const clips = Number(hasClip && !separate);
     const total = nodes.length + images + clips;
+    const imageCount = images + (meta.render_to_image ? nodes.length : 0);
     const merged = !largeLink && (mode===modeLabels[1] || (mode===modeLabels[2] &&
-      [[images,cut.image_count],[clips,cut.video_count],[total,cut.node_count]].some(([n,t])=>t>0 && n>=t)));
+      [[imageCount,cut.image_count],[clips,cut.video_count],[total,cut.node_count]].some(([n,t])=>t>0 && n>=t)));
     function file(mark,label,info) {
       return `<div class="bubble attachment"><span>${icon(mark,21)}</span><div><strong>${label}</strong><small>${info}</small></div></div>`;
     }
     let singleClip = "";
     if (hasClip) {
       const clip = (!merged || separate) && media.video_send_mode==="文件" ? file("file",title+".mp4",`视频文件 · ${size} MB`)
-        : `<div class="bubble sample-video">${picture}<small>可播放视频 · ${size} MB</small></div>`;
+        : `<div class="bubble sample-video"><div class="scenery" aria-hidden="true">${icon("play",29)}</div><small>可播放视频 · ${size} MB</small></div>`;
       if (merged && separate) singleClip = clip;
       else nodes.push(clip);
     }
@@ -801,7 +806,7 @@
       ${action(overDuration?"download.max_video_duration_seconds":"download.max_video_size_mb","调整限制")}</div>` : "";
     if (empty) return limitMessage || `<div class="preview-empty">当前没有可预览的内容${action("platform:"+id,"检查输出选项")}</div>`;
     const forward = merged && nodes.length && !(singleClip && nodes.length===1 && !card);
-    const output = forward ? `<div class="forward"><strong>${icon("merge",15)} 合并转发</strong>${nodes.join("")}</div>` : nodes.join("");
+    const output = forward ? `<div class="forward"><strong>${icon("merge",15)} 合并转发${hasClip && !separate ? " · 含视频" : ""}</strong>${nodes.join("")}</div>` : nodes.join("");
     const debugOn = (draft.admin.debug || until>Date.now()) && draft.admin.debug_chat;
     return `${limitMessage}<div class="mock-head">${logo(platform(id))}<div><strong>媒体解析中枢</strong>
        <small>${nameOf(id)} · ${mode===modeLabels[2]?"按条件 · ":""}${forward ? (singleClip?"合并转发，视频单发":"合并转发") : "逐条发送"}</small></div></div>
